@@ -59,3 +59,61 @@ import Testing
         #expect(r.peak > 0.05, "peak \(r.peak): the audio is not silent")
     }
 }
+
+/// ElevenLabs engine: request shape and streamed playback, with a fake fetch
+/// (no network). The engine is the one Settings > Voice calls for the cloud voice.
+@Suite struct ElevenLabsSpeechTests {
+    final class Sink: PCMSink {
+        var chunks: [Int] = []
+        var flushed = 0
+        func play(_ pcm: Data) { chunks.append(pcm.count) }
+        func flush() { flushed += 1 }
+    }
+
+    @Test func requestCarriesTheKeyAndPcm24000Stream() throws {
+        let s = ElevenLabsSpeech(key: "test-key", voice: "EXAVITQu4vr4xnSDxMaL", rate: 0.5)
+        let r = s.request(for: "hello")
+        #expect(r.url?.absoluteString.contains("/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream") == true)
+        #expect(r.url?.absoluteString.contains("output_format=pcm_24000") == true)
+        #expect(r.value(forHTTPHeaderField: "xi-api-key") == "test-key")
+        let body = try JSONSerialization.jsonObject(with: r.httpBody ?? Data()) as? [String: Any]
+        #expect(body?["model_id"] as? String == "eleven_flash_v2_5")
+        #expect(body?["text"] as? String == "hello")
+    }
+
+    @Test func speakStreamsPcmInChunksThenFlushes() async throws {
+        let sink = Sink()
+        let pcm = Data(repeating: 1, count: 12_000)   // 250 ms at 24 kHz PCM16
+        let fake: OpenAISpeech.Fetch = { _ in
+            AsyncThrowingStream { c in
+                c.yield(pcm.prefix(6_000)); c.yield(pcm.dropFirst(6_000)); c.finish()
+            }
+        }
+        let s = ElevenLabsSpeech(key: "k", voice: "EXAVITQu4vr4xnSDxMaL", sink: sink, fetch: fake)
+        s.speak("  hello there  ")
+        // wait for the worker to drain
+        for _ in 0..<50 where sink.chunks.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(sink.chunks.count >= 2)
+        #expect(sink.chunks.reduce(0, +) == 12_000)
+        s.stop()
+        #expect(sink.flushed >= 1)
+    }
+
+    @Test func fallsBackToTheDeviceVoiceOnAnError() async throws {
+        let sink = Sink()
+        final class Fallback: SpeechEngine, @unchecked Sendable {
+            var name: String { "fallback" }
+            var spoken: [String] = []
+            func speak(_ text: String) { spoken.append(text) }
+            func stop() {}
+        }
+        let fb = Fallback()
+        let boom: OpenAISpeech.Fetch = { _ in
+            AsyncThrowingStream { c in c.finish(throwing: OpenAISpeech.FetchError.status(401)) }
+        }
+        let s = ElevenLabsSpeech(key: "k", voice: "EXAVITQu4vr4xnSDxMaL", sink: sink, fallback: fb, fetch: boom)
+        s.speak("hello")
+        for _ in 0..<50 where fb.spoken.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(fb.spoken == ["hello"])
+    }
+}
