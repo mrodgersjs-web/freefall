@@ -179,10 +179,13 @@ public final class ClientSession {
     }
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
-    public func setSpeech(_ settings: SpeechSettings?, key: () -> String?) {
+    public func setSpeech(_ settings: SpeechSettings?, key: () -> String?, elevenKey: () -> String? = { KeychainStore.read(account: "ELEVENLABS_API_KEY") }) {
         speaker?.stop()
-        speaker = settings.flatMap { Speech.make($0, openAIKey: key) }
+        speaker = settings.flatMap { Speech.make($0, openAIKey: key, elevenKey: elevenKey) }
         if let cloud = speaker as? OpenAISpeech {
+            cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
+        }
+        if let cloud = speaker as? ElevenLabsSpeech {
             cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         }
     }

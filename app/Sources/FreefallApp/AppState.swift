@@ -248,7 +248,7 @@ final class AppState: ObservableObject {
         testVoice?.stop()
         var s = speechSettings
         s.enabled = true
-        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") }, elevenKey: { KeychainStore.read(account: "ELEVENLABS_API_KEY") })
         testVoice?.speak(text)
     }
 
