@@ -19,12 +19,13 @@ import inspect
 import json
 import math
 import os
+import re
 import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote as urlquote, urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
@@ -149,6 +150,107 @@ class JevDirectAction:
     x: int | None = None
     y: int | None = None
     fallback_click_xy: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class BrowserTab:
+    """Discovered loopback CDP page tab across Chrome, Brave, Arc, and Aside."""
+
+    target_id: str
+    title: str
+    url: str
+    ws_url: str
+    browser: str = "chromium"
+    port: int = 9222
+    base_url: str = ""
+    active: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "target_id": self.target_id,
+            "title": self.title,
+            "url": self.url,
+            "ws_url": self.ws_url,
+            "browser": self.browser,
+            "port": self.port,
+            "base_url": self.base_url,
+            "active": self.active,
+        }
+
+
+_BROWSER_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("aside", ("aside", "asidebrowser")),
+    ("arc", ("arc/", "arc ", "the browser company")),
+    ("brave", ("brave",)),
+    ("edge", ("edg/", "edge")),
+    ("chrome", ("chrome/", "google chrome")),
+    ("chromium", ("chromium", "headlesschrome")),
+)
+
+_TAB_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def identify_browser(version_info: dict[str, Any] | None, *, default_port: int = 0) -> str:
+    """Infer browser family (`aside`, `arc`, `brave`, `chrome`, `chromium`, `edge`) from `/json/version`."""
+    if isinstance(version_info, dict):
+        haystack = " ".join(
+            str(version_info.get(k) or "")
+            for k in ("Browser", "User-Agent", "product", "V8-Version")
+        ).lower()
+        for name, needles in _BROWSER_PATTERNS:
+            if any(n in haystack for n in needles):
+                return name
+    if default_port == 9333:
+        return "aside"
+    return "chromium"
+
+
+def score_tab_match(tab: BrowserTab, query: str) -> float:
+    """Score how well a discovered browser tab matches a free-form query (0.0 .. 1.0)."""
+    q = (query or "").strip().lower()
+    if not q:
+        return 0.0
+    if q == tab.target_id.lower():
+        return 1.0
+    title = (tab.title or "").lower()
+    url = (tab.url or "").lower()
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    browser = (tab.browser or "").lower()
+
+    score = 0.0
+    if q == title or q == url or (host and q == host):
+        score = 1.0
+    if q in title:
+        score = max(score, 0.90 if title.startswith(q) else 0.82)
+    if host and q in host:
+        score = max(score, 0.86 if host.startswith(q) else 0.80)
+    if q in url:
+        score = max(score, 0.72)
+
+    q_tokens = _TAB_TOKEN_RE.findall(q)
+    if q_tokens:
+        title_tokens = set(_TAB_TOKEN_RE.findall(title))
+        url_tokens = set(_TAB_TOKEN_RE.findall(host + " " + (parsed.path or "")))
+        all_tokens = title_tokens | url_tokens | ({browser} if browser else set())
+        matched = 0.0
+        for tok in q_tokens:
+            if tok in title_tokens:
+                matched += 1.0
+            elif tok in url_tokens:
+                matched += 0.9
+            elif tok == browser:
+                matched += 0.85
+            elif any(t.startswith(tok) for t in all_tokens):
+                matched += 0.65
+        token_score = (matched / len(q_tokens)) * 0.78
+        if browser and browser in q_tokens and matched > 0.85:
+            token_score = min(0.95, token_score + 0.12)
+        score = max(score, token_score)
+
+    if url.startswith(INTERNAL_SCHEMES):
+        score *= 0.35
+    return round(min(1.0, score), 4)
 
 
 @dataclass
@@ -368,9 +470,33 @@ def snapshot_to_candidates(
         rect = act.get("rect")
         if not isinstance(rect, dict):
             continue
+        if act.get("occluded") is True:
+            continue
+        vis_score = act.get("visibility_score")
+        if vis_score is not None:
+            try:
+                vis_score_f = float(vis_score)
+            except (TypeError, ValueError):
+                vis_score_f = 1.0
+            if vis_score_f <= 0.0:
+                continue
+        else:
+            vis_score_f = 1.0
         x, y, w, h = viewport_rect_to_screen(rect, viewport, scale_dpr=scale_dpr)
         if w <= 0 or h <= 0:
             continue
+        click_pt = act.get("click_point")
+        if isinstance(click_pt, dict) and "x" in click_pt and "y" in click_pt:
+            try:
+                cx, cy, _, _ = viewport_rect_to_screen(
+                    {"x": float(click_pt["x"]), "y": float(click_pt["y"]), "w": 0.0, "h": 0.0},
+                    viewport,
+                    scale_dpr=scale_dpr,
+                )
+                if cx > 0 and cy > 0:
+                    x, y = cx, cy
+            except (TypeError, ValueError):
+                pass
         node_id = act.get("node", idx)
         guard = guards.get(str(node_id), guards.get(node_id))
         cand: dict[str, Any] = {
@@ -389,7 +515,19 @@ def snapshot_to_candidates(
             "layer": 1,  # DOM elements sit inside the active page surface
             "source": "cdp_dom",
             "transport": transport,
+            "visibility_score": vis_score_f,
         }
+        if "visible_ratio" in act:
+            try:
+                cand["visible_ratio"] = float(act["visible_ratio"])
+            except (TypeError, ValueError):
+                pass
+        if "shadow_depth" in act:
+            cand["shadow_depth"] = int(act["shadow_depth"] or 0)
+        if "frame_depth" in act:
+            cand["frame_depth"] = int(act["frame_depth"] or 0)
+        if act.get("frame_path"):
+            cand["frame_path"] = list(act["frame_path"])
         if guard is not None:
             cand["guard"] = guard
         for state_key in ("checked", "selected", "expanded"):
@@ -509,6 +647,8 @@ class JevBrowserBridge:
         self._req_id: int = 0
         self._last_snapshot: BrowserSnapshot | None = None
         self._down_until: float = 0.0
+        self._tabs_cache: dict[str, BrowserTab] = {}
+        self._active_tab: BrowserTab | None = None
         self._lock = asyncio.Lock()
         self.stats: dict[str, int] = {
             "snapshots": 0,
@@ -520,7 +660,12 @@ class JevBrowserBridge:
             "fallbacks": 0,
             "verified_page_key": 0,
             "verified_ax_focus": 0,
+            "tab_switches": 0,
         }
+
+    @property
+    def active_tab(self) -> BrowserTab | None:
+        return self._active_tab
 
     @property
     def transport(self) -> str:
@@ -566,6 +711,172 @@ class JevBrowserBridge:
                 if u not in urls:
                     urls.append(u)
         return urls
+
+    async def _probe_http_tabs(self, base_url: str, http: httpx.AsyncClient) -> list[BrowserTab]:
+        """Discover all loopback page tabs on one CDP HTTP endpoint (Chrome/Brave/Arc/Aside)."""
+        parsed = urlsplit(base_url)
+        port = parsed.port or 9222
+        version_info: dict[str, Any] | None = None
+        try:
+            ver_res = await http.get(f"{base_url}/json/version")
+            if ver_res.status_code == 200:
+                payload = ver_res.json()
+                if isinstance(payload, dict):
+                    version_info = payload
+        except Exception:
+            pass
+        browser = identify_browser(version_info, default_port=port)
+        try:
+            res = await http.get(f"{base_url}/json/list")
+            res.raise_for_status()
+            targets = res.json()
+        except Exception:
+            return []
+        if not isinstance(targets, list):
+            return []
+        tabs: list[BrowserTab] = []
+        for idx, t in enumerate(targets):
+            if not isinstance(t, dict) or t.get("type") != "page":
+                continue
+            ws = t.get("webSocketDebuggerUrl")
+            if not isinstance(ws, str) or not ws.startswith("ws://"):
+                continue
+            if not _is_loopback(urlsplit(ws).hostname):
+                continue
+            tid = str(t.get("id") or f"p{port}-{idx}")
+            tabs.append(
+                BrowserTab(
+                    target_id=tid,
+                    title=str(t.get("title") or ""),
+                    url=str(t.get("url") or ""),
+                    ws_url=ws,
+                    browser=browser,
+                    port=port,
+                    base_url=base_url,
+                    active=(ws == self._ws_url),
+                )
+            )
+        return tabs
+
+    async def list_tabs(
+        self,
+        *,
+        browser: str | None = None,
+        include_internal: bool = False,
+    ) -> list[BrowserTab]:
+        """List all loopback page tabs across discovered Chrome, Brave, Arc, and Aside endpoints."""
+        urls = self._candidate_http_urls()
+        if not urls:
+            return []
+        probe_timeout = min(self.timeout_s, 0.35)
+        async with httpx.AsyncClient(timeout=probe_timeout, trust_env=False) as http:
+            batches = await asyncio.gather(*(self._probe_http_tabs(u, http) for u in urls), return_exceptions=True)
+        want_browser = browser.strip().lower() if browser else None
+        out: list[BrowserTab] = []
+        seen: set[tuple[int, str]] = set()
+        for batch in batches:
+            if not isinstance(batch, list):
+                continue
+            for tab in batch:
+                key = (tab.port, tab.target_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                self._tabs_cache[tab.target_id] = tab
+                if want_browser and tab.browser != want_browser:
+                    continue
+                if not include_internal and tab.url.lower().startswith(INTERNAL_SCHEMES):
+                    continue
+                out.append(tab)
+        return out
+
+    async def find_tab(
+        self,
+        query: str,
+        *,
+        browser: str | None = None,
+        min_score: float = 0.25,
+    ) -> BrowserTab | None:
+        """Find the best matching tab across Aside/Chrome/Brave/Arc without stealing focus or pointer."""
+        q = (query or "").strip()
+        if not q:
+            return None
+        tabs = await self.list_tabs(browser=browser, include_internal=True)
+        if not tabs:
+            return None
+        best: tuple[float, int, BrowserTab] | None = None
+        for idx, tab in enumerate(tabs):
+            if tab.target_id == q:
+                return tab
+            sc = score_tab_match(tab, q)
+            if sc < min_score:
+                continue
+            cand = (sc, -idx, tab)
+            if best is None or cand[:2] > best[:2]:
+                best = cand
+        return best[2] if best is not None else None
+
+    async def activate_tab(
+        self,
+        target_id: str,
+        *,
+        activate_in_browser: bool = True,
+    ) -> BrowserTab | None:
+        """Switch CDP target to `target_id` cursor-free without stealing OS pointer focus."""
+        tid = (target_id or "").strip()
+        if not tid:
+            return None
+        tab = self._tabs_cache.get(tid)
+        if tab is None:
+            await self.list_tabs(include_internal=True)
+            tab = self._tabs_cache.get(tid)
+        if tab is None:
+            return None
+        if not tab.ws_url.startswith("ws://") or not _is_loopback(urlsplit(tab.ws_url).hostname):
+            return None
+
+        activated_via_http = False
+        if activate_in_browser and tab.base_url and _is_loopback(urlsplit(tab.base_url).hostname):
+            try:
+                async with httpx.AsyncClient(timeout=min(self.timeout_s, 0.35), trust_env=False) as http:
+                    r = await http.get(f"{tab.base_url}/json/activate/{urlquote(tid, safe='')}")
+                    activated_via_http = 200 <= r.status_code < 300
+            except Exception:
+                activated_via_http = False
+
+        async with self._lock:
+            await self.close()
+            self._ws_url = tab.ws_url
+            self._ws = await connect(
+                tab.ws_url,
+                open_timeout=self.timeout_s,
+                proxy=None,
+                max_size=8 * 1024 * 1024,
+            )
+            self._transport = "cdp_ws"
+            self._socket_path = None
+            self._last_snapshot = None
+            self._down_until = 0.0
+            active_tab = BrowserTab(
+                target_id=tab.target_id,
+                title=tab.title,
+                url=tab.url,
+                ws_url=tab.ws_url,
+                browser=tab.browser,
+                port=tab.port,
+                base_url=tab.base_url,
+                active=True,
+            )
+            self._active_tab = active_tab
+            self._tabs_cache[tid] = active_tab
+            self.stats["tab_switches"] += 1
+
+        if activate_in_browser and not activated_via_http:
+            try:
+                await self._cdp("Target.activateTarget", {"targetId": tid})
+            except Exception:
+                pass
+        return active_tab
 
     async def _probe_http_cdp(self, base_url: str, http: httpx.AsyncClient) -> str | None:
         try:
