@@ -998,8 +998,15 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        escalation = None
+        if model is None and provider is None and cfg.escalation_provider:
+            try:
+                escalation = get_provider(cfg.escalation_provider, cfg)
+            except Exception as exc:
+                log(f"escalation provider skipped ({cfg.escalation_provider}): {type(exc).__name__}")
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
+            escalation_provider=escalation,
             decider=decision,
             ring=self.ring,
             executor=sink,

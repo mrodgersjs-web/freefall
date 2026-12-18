@@ -106,6 +106,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "escalation_provider",
         "stt",
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
@@ -145,6 +146,27 @@ def _is_loopback(host: str | None) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_direct_lan(host: str | None) -> bool:
+    """True for loopback, RFC1918 private LAN, and Tailscale/CGNAT WireGuard peers."""
+    if not host:
+        return False
+    name = host.strip("[]").lower().rstrip(".")
+    if name == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_private:
+        return True
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT
 
 
 def ws_proxy(url: str) -> bool | None:
@@ -189,6 +211,7 @@ DRIVE_MAX_TURNS = 10
 @dataclass
 class Config:
     provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
+    escalation_provider: str = ""  # optional fallback vision planner on repeat/refused/model stall
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 

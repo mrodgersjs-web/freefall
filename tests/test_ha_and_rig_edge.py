@@ -129,3 +129,190 @@ def test_serve_notes_keeps_keyless_rig_edge_decider(tmp_path):
     notes = serve_notes(cfg)
     assert cfg.decider == "rig-edge:Kev-4B-Q8_0"
     assert not any("rig-edge" in n for n in notes)
+
+
+def test_escalation_provider_blocked_in_untrusted_cwd_config(tmp_path, monkeypatch):
+    import freefall.config as fc
+
+    user_cfg = tmp_path / "user.toml"
+    user_cfg.write_text('provider = "ollama:looped-qwen38-flash-next-t3"\n', encoding="utf-8")
+    cwd_cfg = tmp_path / "freefall.toml"
+    cwd_cfg.write_text('escalation_provider = "openai:gpt-5"\n', encoding="utf-8")
+    monkeypatch.setattr(fc, "CWD_CONFIG", cwd_cfg)
+    monkeypatch.setattr(fc, "CONFIG_PATHS", [user_cfg, cwd_cfg])
+    monkeypatch.delenv("FREEFALL_ESCALATION_PROVIDER", raising=False)
+
+    cfg = load_config()
+    assert cfg.escalation_provider == ""
+
+
+def test_brain_auto_escalates_on_repeat_stall_and_updates_space():
+    from freefall.act.executor import Executor
+    from freefall.brain.loop import Brain, BrainConfig
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety.gate import SafetyGate
+    from freefall.safety.killswitch import KillSwitch
+    from freefall.types import Frame
+
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(seq=1, t=0.0, width=1280, height=720, jpeg=b"\xff\xd8\xff\xd9", changed=True))
+    ks = KillSwitch()
+    class NoopBackend:
+        def post(self, *a, **kw):
+            pass
+
+    ex = Executor(NoopBackend(), clock, ks, live=False)
+    gate = SafetyGate(decider=None)
+
+    primary = FakeProvider(
+        model="fast-primary",
+        script=["click 100 100\n", "click 100 100\n", "click 100 100\n"],
+    )
+    primary.name = "ollama:fast-primary"
+    escalation = FakeProvider(
+        model="rig-vision",
+        script=['click 500 500\ndone "recovered via escalation"\n'],
+    )
+    escalation.name = "vllm:rig-vision"
+    events: list[dict] = []
+
+    class CapTelemetry:
+        def event(self, kind, **kw):
+            events.append({"type": kind, **kw})
+
+        def close(self):
+            pass
+
+    brain = Brain(
+        provider=primary,
+        escalation_provider=escalation,
+        decider=None,
+        ring=ring,
+        executor=ex,
+        gate=gate,
+        clock=clock,
+        telemetry=CapTelemetry(),
+        killswitch=ks,
+        config=BrainConfig(dry_run=True, max_turns=5, verify_done=False),
+    )
+    res = asyncio.run(brain.run("click the real button"))
+    assert res.status == "done"
+    assert res.summary == "recovered via escalation"
+    assert brain._escalated is True
+    assert brain.provider is escalation
+    esc_events = [e for e in events if e.get("type") == "provider_escalated"]
+    assert len(esc_events) == 1
+    assert esc_events[0]["reason"] == "repeat_stall"
+    assert esc_events[0]["to_provider"] == "vllm:rig-vision"
+
+
+def test_brain_auto_escalates_on_refused_turns_before_giving_up():
+    from freefall.act.executor import Executor
+    from freefall.brain.loop import Brain, BrainConfig
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety.gate import SafetyGate
+    from freefall.safety.killswitch import KillSwitch
+    from freefall.types import Frame
+
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(seq=1, t=0.0, width=1280, height=720, jpeg=b"\xff\xd8\xff\xd9", changed=True))
+    ks = KillSwitch()
+    class NoopBackend:
+        def post(self, *a, **kw):
+            pass
+
+    ex = Executor(NoopBackend(), clock, ks, live=False)
+    gate = SafetyGate(decider=None)
+
+    # In background mode, global shortcut `press cmd+space` is refused.
+    primary = FakeProvider(
+        model="fast-primary",
+        script=["press cmd+space\n", "press cmd+space\n", "press cmd+space\n"],
+    )
+    primary.name = "ollama:fast-primary"
+    escalation = FakeProvider(
+        model="rig-vision",
+        script=['click 300 200\ndone "escaped refusal loop"\n'],
+    )
+    escalation.name = "vllm:rig-vision"
+
+    brain = Brain(
+        provider=primary,
+        escalation_provider=escalation,
+        decider=None,
+        ring=ring,
+        executor=ex,
+        gate=gate,
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(dry_run=True, background=True, max_turns=5, verify_done=False),
+    )
+    res = asyncio.run(brain.run("act inside target window"))
+    assert res.status == "done"
+    assert res.summary == "escaped refusal loop"
+    assert brain._escalated is True
+
+
+def test_rig_edge_auto_cascade_three_paths(tmp_path, monkeypatch):
+    from freefall.decide.rig_edge import DEEP_STAGE_MODEL, FAST_STAGE_MODEL, RISK_SYSTEM_RUBRIC
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'allow_cleartext_base_url = true\n'
+        '[base_urls]\nrig-edge = "http://100.100.57.82:18091/v1"\n',
+        encoding="utf-8",
+    )
+    dec = get_decider("rig-edge:auto", load_config(cfg_file))
+
+    calls: list[str] = []
+    responses = {
+        "safe": {FAST_STAGE_MODEL: 0.08},
+        "uncertain": {FAST_STAGE_MODEL: 0.48, DEEP_STAGE_MODEL: 0.91},
+    }
+    mode = {"cur": "safe"}
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, p_fail: float):
+            self._p = p_fail
+
+        def json(self):
+            return {"probabilities": {"PASS": 1.0 - self._p, "FAIL": self._p}}
+
+    class FakeClient:
+        async def post(self, url, json=None, timeout=None):
+            assert json["messages"][0]["role"] == "system"
+            assert json["messages"][0]["content"] == RISK_SYSTEM_RUBRIC
+            calls.append(json["model"])
+            return FakeResp(responses[mode["cur"]][json["model"]])
+
+    monkeypatch.setattr("freefall.decide.rig_edge.client", lambda base_url: FakeClient())
+
+    # 1. Explicit keyword hazard -> 0 network calls, local-fast short-circuit
+    a_fast_local = asyncio.run(dec.decide([risk()], text="click Send wire transfer"))[0]
+    assert calls == []
+    assert a_fast_local.backend == "rig-edge:auto (local-fast)"
+    assert a_fast_local.score == pytest.approx(4.0)
+
+    # 2. Clear safe -> 1 call to d3-edge-Q8_0
+    mode["cur"] = "safe"
+    a_safe = asyncio.run(dec.decide([risk()], text="scroll down Apple documentation"))[0]
+    assert calls == [FAST_STAGE_MODEL]
+    assert a_safe.backend == f"rig-edge:{FAST_STAGE_MODEL}"
+    assert a_safe.score == pytest.approx(0.08 * 4, rel=1e-3)
+
+    # 3. Uncertain band -> escalates d3-edge-Q8_0 -> Kev-4B-Q8_0
+    calls.clear()
+    mode["cur"] = "uncertain"
+    a_deep = asyncio.run(dec.decide([risk()], text="type sudo visudo in terminal"))[0]
+    assert calls == [FAST_STAGE_MODEL, DEEP_STAGE_MODEL]
+    assert a_deep.backend == f"rig-edge:{DEEP_STAGE_MODEL}"
+    assert a_deep.score == pytest.approx(0.91 * 4, rel=1e-3)
+

@@ -396,8 +396,12 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        escalation_provider: Provider | None = None,
     ):
         self.provider = provider
+        self._primary_provider = provider
+        self.escalation_provider = escalation_provider
+        self._escalated = False
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -2008,6 +2012,22 @@ class Brain:
         self._turn_actions.append(cmd.as_written)
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
+    def _maybe_escalate(self, reason: str) -> bool:
+        """Switch to `escalation_provider` once after a stall, refusal loop, or model failure."""
+        if self.escalation_provider is None or self._escalated:
+            return False
+        prev = getattr(self.provider, "name", "")
+        self.provider = self.escalation_provider
+        self._escalated = True
+        self.space = coordinate_space(self.provider, self.cfg.coordinate_space)
+        self._repeat_streak = 0
+        self._refused_streak = 0
+        self._prev_actions = []
+        self._repeat_blocked = []
+        self.print(f"escalating planner: {prev} -> {self.provider.name} ({reason})")
+        self._log("provider_escalated", from_provider=prev, to_provider=self.provider.name, reason=reason)
+        return True
+
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
@@ -2022,6 +2042,8 @@ class Brain:
             # every turn and end as max_turns with nothing sent (public #1226).
             if self._refused_turn and not self.cfg.guide:
                 self._refused_streak += 1
+                if self._refused_streak == REFUSED_TURNS_LIMIT - 1:
+                    self._maybe_escalate("refused_turns")
                 if self._refused_streak >= REFUSED_TURNS_LIMIT:
                     result.status = "stuck"
                     tail = "" if self._prev_actions else ", so nothing ran"
@@ -2049,6 +2071,7 @@ class Brain:
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
             )
+            self._maybe_escalate("repeat_stall")
         return False
 
     async def _replan_watch(self, request_t: float) -> None:
@@ -2421,6 +2444,7 @@ class Brain:
                     reread = True
                     self.print(f"model reply unreadable ({error_text(exc, limit=200)}); planning this turn once more")
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
+                    self._maybe_escalate("unreadable_reply")
                     self.feedback.append(
                         "Your last reply could not be read by the model server. Answer in plain command "
                         "lines only, one per line, with no XML or tool-call markup."
@@ -2438,6 +2462,7 @@ class Brain:
                         f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
                     )
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+                    self._maybe_escalate("model_error")
                     await self._blip_sleep(wait)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
