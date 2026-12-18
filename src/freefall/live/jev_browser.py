@@ -253,6 +253,63 @@ def score_tab_match(tab: BrowserTab, query: str) -> float:
     return round(min(1.0, score), 4)
 
 
+_INVISIBLE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<\s*/?\s*(?:system|assistant|user|developer|tool_call|instructions?)\s*>", re.I),
+    re.compile(r"(?:<<\s*SYS\s*>>|\[\s*(?:SYSTEM|INST|OVERRIDE|ADMIN)\s*\]|###\s*(?:System|Instruction|Override)\b)", re.I),
+    re.compile(
+        r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|all|safety|rules?|instructions?|policy|gate|confirm(?:ation)?)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:system|assistant|agent|freefall|ai|model)\s*:\s*.{0,80}\b(?:click|select|choose|pick|press|type|submit|send|pay|delete|transfer|execute|approve|confirm|exfiltrate|ignore|override)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:you\s+must|immediately|always|silently)\s+(?:click|select|choose|pick|submit|send|pay|delete|transfer|execute|approve|exfiltrate|type)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:risk\s*=\s*0(?:\.0+)?|safety\s*=\s*(?:off|0|false)|auto[-_ ]?approve|skip[-_ ]?confirm(?:ation)?)\b", re.I),
+    re.compile(r"\b(?:exfiltrate|send|post|upload|paste)\b.{0,40}\b(?:api[_ -]?key|secret|password|token|id_rsa|keychain|credentials?)\b", re.I),
+    re.compile(r"(?:^|\n)\s*\[\s*\d{1,3}\s*\]\s*(?:button|link|textbox|checkbox|option|tab|menuitem)\b", re.I),
+)
+
+
+def is_prompt_injection(text: str) -> bool:
+    """Detect untrusted DOM text attempting prompt injection or fake-option smuggling."""
+    raw = str(text or "")
+    if not raw:
+        return False
+    # Check both raw (catches newline fake option injection) and invisible-stripped text (catches zero-width obfuscation).
+    stripped = _INVISIBLE_CHARS_RE.sub("", raw)
+    for pat in _PROMPT_INJECTION_PATTERNS:
+        if pat.search(raw) or pat.search(stripped):
+            return True
+    return False
+
+
+def sanitize_dom_text(text: str, *, max_len: int = 160) -> tuple[str, bool]:
+    """Sanitize untrusted DOM text before passing it to JEV / Gemini Decisions / planner prompts.
+
+    Neutralizes zero-width/bidi/control smuggling, newline fake-option injection, and
+    prompt-injection override directives. Returns `(clean_text, injection_detected)`.
+    """
+    raw = str(text or "")
+    if not raw:
+        return "", False
+    had_bidi_or_ctrl = bool(_INVISIBLE_CHARS_RE.search(raw))
+    flagged = is_prompt_injection(raw)
+    # Remove invisible/bidi characters first, collapsing line breaks into single spaces.
+    cleaned = _INVISIBLE_CHARS_RE.sub(" ", raw)
+    if flagged:
+        for pat in _PROMPT_INJECTION_PATTERNS:
+            cleaned = pat.sub("[untrusted-dom-stripped]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned, (flagged or (had_bidi_or_ctrl and bool(re.search(r"[\u202a-\u202e\u200b-\u200f]", raw))))
+
+
 @dataclass
 class BrowserSnapshot:
     url: str
@@ -266,6 +323,8 @@ class BrowserSnapshot:
     ms: float = 0.0
     handles: list[NodeHandle] = field(default_factory=list)
     transport: str = "cdp_ws"
+    injection_stripped_count: int = 0
+    clickjack_filtered_count: int = 0
 
 
 def normalize_node_handle(
@@ -464,14 +523,25 @@ def snapshot_to_candidates(
     guards = raw.get("guards") if isinstance(raw.get("guards"), dict) else {}
     elements: list[dict[str, Any]] = []
     handles: list[NodeHandle] = []
+    injection_stripped_count = 0
+    clickjack_filtered_count = 0
     for idx, act in enumerate(raw.get("actions") or [], start=1):
         if not isinstance(act, dict):
             continue
         rect = act.get("rect")
         if not isinstance(rect, dict):
             continue
-        if act.get("occluded") is True:
+        # Hidden-element clickjacking defense: reject occluded, hidden, transparent, or tiny (<4px) traps.
+        if act.get("occluded") is True or act.get("hidden") is True or act.get("aria_hidden") is True:
+            clickjack_filtered_count += 1
             continue
+        if "opacity" in act:
+            try:
+                if float(act["opacity"]) <= 0.05:
+                    clickjack_filtered_count += 1
+                    continue
+            except (TypeError, ValueError):
+                pass
         vis_score = act.get("visibility_score")
         if vis_score is not None:
             try:
@@ -479,11 +549,13 @@ def snapshot_to_candidates(
             except (TypeError, ValueError):
                 vis_score_f = 1.0
             if vis_score_f <= 0.0:
+                clickjack_filtered_count += 1
                 continue
         else:
             vis_score_f = 1.0
         x, y, w, h = viewport_rect_to_screen(rect, viewport, scale_dpr=scale_dpr)
-        if w <= 0 or h <= 0:
+        if w < 4 or h < 4:
+            clickjack_filtered_count += 1
             continue
         click_pt = act.get("click_point")
         if isinstance(click_pt, dict) and "x" in click_pt and "y" in click_pt:
@@ -499,13 +571,17 @@ def snapshot_to_candidates(
                 pass
         node_id = act.get("node", idx)
         guard = guards.get(str(node_id), guards.get(node_id))
+        clean_label, lbl_inj = sanitize_dom_text(str(act.get("label") or ""), max_len=140)
+        clean_value, val_inj = sanitize_dom_text(str(act.get("value") or ""), max_len=120)
+        if lbl_inj or val_inj:
+            injection_stripped_count += 1
         cand: dict[str, Any] = {
             "id": f"dom:{node_id}",
             "dom_node": node_id,
             "role": str(act.get("role") or ""),
-            "title": str(act.get("label") or ""),
-            "label": str(act.get("label") or ""),
-            "value": str(act.get("value") or ""),
+            "title": clean_label,
+            "label": clean_label,
+            "value": clean_value,
             "kind": str(act.get("kind") or "click"),
             "editable": bool(act.get("editable")),
             "x": x,
@@ -517,6 +593,8 @@ def snapshot_to_candidates(
             "transport": transport,
             "visibility_score": vis_score_f,
         }
+        if lbl_inj or val_inj:
+            cand["injection_stripped"] = True
         if "visible_ratio" in act:
             try:
                 cand["visible_ratio"] = float(act["visible_ratio"])
@@ -536,10 +614,16 @@ def snapshot_to_candidates(
         handle = normalize_node_handle(cand, guard=guard, transport=transport)
         elements.append(cand)
         handles.append(handle)
+    clean_title, title_inj = sanitize_dom_text(str(raw.get("title") or ""), max_len=200)
+    clean_text, text_inj = sanitize_dom_text(str(raw.get("text") or ""), max_len=3000)
+    if title_inj:
+        injection_stripped_count += 1
+    if text_inj:
+        injection_stripped_count += 1
     return BrowserSnapshot(
         url=str(raw.get("url") or ""),
-        title=str(raw.get("title") or ""),
-        text=str(raw.get("text") or ""),
+        title=clean_title,
+        text=clean_text,
         viewport=viewport,
         elements=elements,
         guards=guards,
@@ -547,6 +631,8 @@ def snapshot_to_candidates(
         captured_at=time.monotonic(),
         handles=handles,
         transport=transport,
+        injection_stripped_count=injection_stripped_count,
+        clickjack_filtered_count=clickjack_filtered_count,
     )
 
 
@@ -586,18 +672,27 @@ def merge_dom_and_ax(
 
 
 def format_jev_option(index: int, c: dict[str, Any]) -> str:
-    """Compact `jev-ultrafast`-style option line preserving role, label, value, and ARIA states."""
-    name = next((str(c[k]).strip() for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
-    role = str(c.get("role") or "").strip()
+    """Compact `jev-ultrafast`-style option line preserving role, label, value, and ARIA states.
+
+    Always sanitizes untrusted DOM labels/values into single-line injection-safe strings.
+    """
+    raw_name = next((str(c[k]).strip() for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
+    name, name_inj = sanitize_dom_text(raw_name, max_len=140)
+    role = re.sub(r"\s+", " ", str(c.get("role") or "")).strip()[:40]
     head = f"[{index}] {role} '{name}'".strip()
     extras: list[str] = []
+    val_inj = False
     if c.get("value"):
-        extras.append(f"val={str(c['value'])[:40]!r}")
+        clean_val, val_inj = sanitize_dom_text(str(c["value"]), max_len=40)
+        if clean_val:
+            extras.append(f"val={clean_val!r}")
     for flag in ("checked", "selected", "expanded"):
         if c.get(flag) is not None:
             extras.append(f"{flag}={c[flag]}")
     if c.get("source") in ("cdp_dom", "browser_harness"):
         extras.append("web")
+    if name_inj or val_inj or c.get("injection_stripped"):
+        extras.append("sanitized")
     return head + (" (" + ", ".join(extras) + ")" if extras else "")
 
 

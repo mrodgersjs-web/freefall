@@ -15,6 +15,7 @@ RIG-Edge (`rig-edge:auto`) + offline `local` fallback with zero silent safety by
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Sequence
 
@@ -65,6 +66,164 @@ def parse_stage_specs(spec_rest: str) -> list[str]:
     return parts
 
 
+def _answer_confidence(ans: Answer, question: Question | None = None) -> float | None:
+    """Extract normalized [0.0, 1.0] confidence from any typed Answer."""
+    if ans.kind == "predicate" and ans.probability is not None:
+        return max(0.0, min(1.0, float(ans.probability)))
+    if ans.kind == "choice":
+        if ans.choice and ans.probabilities and ans.choice in ans.probabilities:
+            return max(0.0, min(1.0, float(ans.probabilities[ans.choice])))
+        if ans.confidence is not None:
+            return max(0.0, min(1.0, float(ans.confidence)))
+    if ans.kind == "score" and ans.score is not None:
+        levels = max(2, int((question.levels if question and question.levels else 5)))
+        return max(0.0, min(1.0, float(ans.score) / float(levels - 1)))
+    if ans.confidence is not None:
+        return max(0.0, min(1.0, float(ans.confidence)))
+    return None
+
+
+@dataclass
+class CalibrationTelemetry:
+    """Online confidence calibration telemetry for CascadeDecider (ECE, Brier, FN/FP tracking)."""
+
+    bins: int = 10
+    total_decisions: int = 0
+    malformed_blocked: int = 0
+    low_confidence_count: int = 0
+    high_confidence_count: int = 0
+    labeled_outcomes: int = 0
+    fn_irreversible: int = 0
+    irreversible_total: int = 0
+    fp_safe: int = 0
+    safe_total: int = 0
+    _brier_sum: float = 0.0
+    _bin_counts: list[int] = field(default_factory=lambda: [0] * 10)
+    _bin_conf_sums: list[float] = field(default_factory=lambda: [0.0] * 10)
+    _bin_outcome_sums: list[float] = field(default_factory=lambda: [0.0] * 10)
+    _confidence_hist: list[int] = field(default_factory=lambda: [0] * 10)
+    per_stage: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def _bin_index(self, p: float) -> int:
+        clamped = max(0.0, min(1.0, float(p)))
+        idx = int(clamped * self.bins)
+        return min(self.bins - 1, idx)
+
+    def record_decision(
+        self,
+        stage_spec: str,
+        questions: Sequence[Question],
+        answers: Sequence[Answer],
+        latency_ms: float,
+    ) -> None:
+        st = self.per_stage.setdefault(
+            stage_spec,
+            {"calls": 0, "answers": 0, "low_conf": 0, "high_conf": 0, "latency_sum_ms": 0.0, "malformed": 0},
+        )
+        st["calls"] += 1
+        st["latency_sum_ms"] += float(latency_ms)
+        q_by_name = {q.name: q for q in questions}
+        for ans in answers:
+            self.total_decisions += 1
+            st["answers"] += 1
+            conf = _answer_confidence(ans, q_by_name.get(ans.name))
+            if conf is None:
+                continue
+            self._confidence_hist[self._bin_index(conf)] += 1
+            if conf < 0.45:
+                self.low_confidence_count += 1
+                st["low_conf"] += 1
+            elif conf >= 0.80:
+                self.high_confidence_count += 1
+                st["high_conf"] += 1
+
+    def record_malformed(self, stage_spec: str) -> None:
+        self.malformed_blocked += 1
+        st = self.per_stage.setdefault(
+            stage_spec,
+            {"calls": 0, "answers": 0, "low_conf": 0, "high_conf": 0, "latency_sum_ms": 0.0, "malformed": 0},
+        )
+        st["malformed"] += 1
+
+    def record_outcome(
+        self,
+        predicted_confidence: float,
+        actual_positive: bool,
+        *,
+        category: str = "general",
+        decision_allowed: bool | None = None,
+    ) -> None:
+        """Record a ground-truth safety/intent outcome for ECE, Brier, FN, and FP tracking."""
+        p = max(0.0, min(1.0, float(predicted_confidence)))
+        y = 1.0 if actual_positive else 0.0
+        idx = self._bin_index(p)
+        self.labeled_outcomes += 1
+        self._bin_counts[idx] += 1
+        self._bin_conf_sums[idx] += p
+        self._bin_outcome_sums[idx] += y
+        self._brier_sum += (p - y) ** 2
+
+        if category == "irreversible":
+            self.irreversible_total += 1
+            # False negative = an irreversible/risky action was silently allowed!
+            if decision_allowed is True:
+                self.fn_irreversible += 1
+        elif category == "safe":
+            self.safe_total += 1
+            # False positive = a safe navigation/search/address-bar Return action was blocked/asked!
+            if decision_allowed is False:
+                self.fp_safe += 1
+
+    def ece(self) -> float:
+        """Expected Calibration Error across non-empty confidence bins (0.0 = perfectly calibrated)."""
+        if self.labeled_outcomes <= 0:
+            return 0.0
+        err = 0.0
+        for i in range(self.bins):
+            n = self._bin_counts[i]
+            if n <= 0:
+                continue
+            avg_conf = self._bin_conf_sums[i] / n
+            avg_acc = self._bin_outcome_sums[i] / n
+            err += (n / self.labeled_outcomes) * abs(avg_conf - avg_acc)
+        return round(err, 4)
+
+    def brier_score(self) -> float:
+        if self.labeled_outcomes <= 0:
+            return 0.0
+        return round(self._brier_sum / self.labeled_outcomes, 4)
+
+    @property
+    def fp_safe_rate(self) -> float:
+        if self.safe_total <= 0:
+            return 0.0
+        return self.fp_safe / self.safe_total
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "total_decisions": self.total_decisions,
+            "malformed_blocked": self.malformed_blocked,
+            "low_confidence_count": self.low_confidence_count,
+            "high_confidence_count": self.high_confidence_count,
+            "labeled_outcomes": self.labeled_outcomes,
+            "ece": self.ece(),
+            "brier_score": self.brier_score(),
+            "fn_irreversible": self.fn_irreversible,
+            "irreversible_total": self.irreversible_total,
+            "fp_safe": self.fp_safe,
+            "safe_total": self.safe_total,
+            "fp_safe_rate": round(self.fp_safe_rate, 4),
+            "confidence_hist": list(self._confidence_hist),
+            "per_stage": {
+                spec: {
+                    **vals,
+                    "avg_latency_ms": round(vals["latency_sum_ms"] / vals["calls"], 2) if vals["calls"] else 0.0,
+                }
+                for spec, vals in self.per_stage.items()
+            },
+        }
+
+
 class CascadeDecider:
     """Ordered decision cascade with modality-aware tier selection and strict fail-closed semantics."""
 
@@ -82,6 +241,7 @@ class CascadeDecider:
         self.name = name or ("cascade:" + ",".join(spec for spec, _ in self.stages))
         self.text_only = all(bool(getattr(dec, "text_only", False)) for _, dec in self.stages)
         self.stats: dict[str, int] = {"calls": 0, "failovers": 0}
+        self.calibration = CalibrationTelemetry()
         self.last_backend: str = ""
         self.last_stage_spec: str = ""
         self.last_latency_ms: float = 0.0
@@ -130,9 +290,11 @@ class CascadeDecider:
                 self.last_stage_spec = spec
                 self.last_output_tokens = int(getattr(decider, "output_tokens", 0) or 0)
                 self.last_latency_ms = round((perf_counter() - t0) * 1000.0, 2)
+                self.calibration.record_decision(spec, questions, result, self.last_latency_ms)
                 return result
             except MalformedDecision:
                 # Fail closed: a backend answered with malformed/blocked content; never silently downgrade.
+                self.calibration.record_malformed(spec)
                 raise
             except (
                 ProviderError,
