@@ -111,18 +111,29 @@ def _status(e: BaseException) -> int | None:
 
 def _network(e: BaseException) -> bool:
     # Timeouts (connect, read, write, pool), a refused or failed connection,
-    # and a stream the server dropped part way. Imported here: the safety
-    # gate imports this module, and the parity fixture generators import the
-    # gate with the standard library only.
+    # a stream the server dropped part way, and transient TLS alerts such as
+    # SSLV3_ALERT_BAD_RECORD_MAC (#2049). Certificate verification failures and
+    # client-side protocol/scheme bugs are permanent, not transient blips.
+    # Imported here: the safety gate imports this module, and the parity
+    # fixture generators import the gate with the standard library only.
+    import ssl
+
     import httpx
 
-    return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
+    if isinstance(e, (ssl.SSLCertVerificationError, httpx.UnsupportedProtocol, httpx.LocalProtocolError)):
+        return False
+    return isinstance(e, (httpx.TransportError, ssl.SSLError))
 
 
 def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
-    for e in _chain(exc):
+    import ssl
+
+    chain = list(_chain(exc))
+    if any(isinstance(e, ssl.SSLCertVerificationError) for e in chain):
+        return None
+    for e in chain:
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S

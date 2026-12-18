@@ -431,6 +431,8 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
             value = float(value)
+            if not math.isfinite(value):
+                expected, ok = "a finite number", False
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -443,7 +445,7 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     else:
         return value
     if not ok:
-        raise ValueError(f"config {key!r} must be {expected}, got {value!r}")
+        raise ConfigError(f"config {key!r} must be {expected}, got {value!r}")
     return value
 
 
@@ -486,9 +488,21 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
     return applied
 
 
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
-        return raw.lower() in {"1", "true", "yes", "on"}
+        normalized = raw.strip().lower()
+        if normalized in _BOOL_TRUE:
+            return True
+        if normalized in _BOOL_FALSE:
+            return False
+        name = env or "value"
+        raise ConfigError(
+            f"{name} must be a boolean (1/true/yes/on or 0/false/no/off), got {raw!r}"
+        )
     if isinstance(current, int):
         try:
             return int(raw)

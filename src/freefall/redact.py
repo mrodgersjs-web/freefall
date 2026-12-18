@@ -160,10 +160,10 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     text = text[:MAX_SCAN]
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
-    candidates = (*proxy_passwords(), *extra)
-    values = sorted(
-        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
-    )
+    # Proxy passwords and caller-supplied `extra` values are explicit
+    # credentials, so scrub them even when shorter than _MIN_SECRET_LEN (#2074).
+    explicit = (v for v in (*proxy_passwords(), *extra) if v)
+    values = sorted({*configured_secrets(), *explicit}, key=len, reverse=True)
     for value in values:
         if value in text:
             text = text.replace(value, MARK)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from typing import Any, AsyncIterator
 
 import httpx
@@ -81,6 +82,18 @@ async def aclose_all() -> None:
         await _clients.pop(key)[1].aclose()
 
 
+async def _discard_client(pool_key: str, broken: httpx.AsyncClient) -> None:
+    """Drop a pooled client after a TLS error so the next retry uses a fresh connection."""
+    entry = _clients.get(pool_key)
+    if entry is not None and entry[1] is broken:
+        _clients.pop(pool_key, None)
+    if not broken.is_closed:
+        try:
+            await broken.aclose()
+        except Exception:
+            pass
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
@@ -147,53 +160,69 @@ async def sse_json(
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
-    c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
-        if timing:
-            timing.mark_headers()
-        if resp.status_code >= 400:
-            body = await resp.aread()
-            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
-            if resp.status_code == 404 and model_spec:
-                text += model_not_found_hint(model_spec)
-            raise ProviderError(
-                text,
-                status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
-            )
-        pending: list[str] = []
-        async for data in _sse_data(resp):
-            if data is None:
-                if not pending:
-                    continue
-                raw = "\n".join(pending)
-                pending.clear()
-            elif pending:
-                pending.append(data)
-                continue
-            else:
-                # Some compatible servers omit separators between complete objects.
-                raw = data
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                # Only an incomplete first line can continue after a newline.
-                if data is not None and exc.pos == len(raw):
+    pool_key = base_url or _origin(url)
+    c = client(pool_key)
+    try:
+        async with c.stream("POST", url, headers=headers, json=payload) as resp:
+            if timing:
+                timing.mark_headers()
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+                if resp.status_code == 404 and model_spec:
+                    text += model_not_found_hint(model_spec)
+                raise ProviderError(
+                    text,
+                    status=resp.status_code,
+                    retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                )
+            pending: list[str] = []
+            async for data in _sse_data(resp):
+                if data is None:
+                    if not pending:
+                        continue
+                    raw = "\n".join(pending)
+                    pending.clear()
+                elif pending:
                     pending.append(data)
-                continue
-            if isinstance(event, dict):
-                yield event
+                    continue
+                else:
+                    # Some compatible servers omit separators between complete objects.
+                    raw = data
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    # Only an incomplete first line can continue after a newline.
+                    if data is not None and exc.pos == len(raw):
+                        pending.append(data)
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except ssl.SSLError:
+        await _discard_client(pool_key, c)
+        raise
 
 
 async def post_json(
     url: str, *, headers: dict[str, str], payload: dict[str, Any], base_url: str = "", timeout: float | None = None
 ) -> dict[str, Any]:
-    c = client(base_url or _origin(url))
-    resp = await c.post(url, headers=headers, json=payload, timeout=timeout or timeout_for(url))
+    pool_key = base_url or _origin(url)
+    c = client(pool_key)
+    try:
+        resp = await c.post(url, headers=headers, json=payload, timeout=timeout or timeout_for(url))
+    except ssl.SSLError:
+        await _discard_client(pool_key, c)
+        raise
     if resp.status_code >= 400:
         raise ProviderError(
             f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",
             status=resp.status_code,
             retry_after=parse_retry_after(resp.headers.get("retry-after")),
         )
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        raise ProviderError(
+            f"HTTP {resp.status_code} from {httpx.URL(url).host}: invalid JSON ({_safe_error_text(resp.content)})",
+            status=resp.status_code,
+        ) from None
