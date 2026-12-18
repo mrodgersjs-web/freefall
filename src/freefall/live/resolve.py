@@ -272,9 +272,10 @@ AX_POLL_S = 0.25
 
 
 class Resolver:
-    """4-tier sub-100ms screen & browser resolver:
+    """5-tier sub-100ms screen & browser resolver:
     0. Parallel CDP DOM (`jev_snapshot.js`) + AX fuzzy match (zero model cost, ~3-10ms);
     1. JEV / Gemini Decision-2 single-pass indexed choice over up to 80 unified DOM + AX items;
+    1.8. Set-of-Mark (SoM) visual tagging hybrid grounder for canvas/WebGL/image/non-DOM targets;
     2. Pixel/ROI vision grounder on the newest frame (Blackwell / rig-vision / Gemini Computer Use)."""
 
     def __init__(
@@ -290,6 +291,7 @@ class Resolver:
         browser=None,
         selector_memory=None,
         scope_fn: Callable[[], str] | None = None,
+        som_grounder=None,
     ):
         self.ax_query = ax_query
         self.elements = elements
@@ -301,6 +303,7 @@ class Resolver:
         self.browser = browser  # optional JevBrowserBridge for instant CDP DOM indexing
         self.selector_memory = selector_memory  # optional JevSelectorMemory Tier-0 LRU cache
         self.scope_fn = scope_fn
+        self.som_grounder = som_grounder  # optional Tier 1.8 Set-of-Mark visual hybrid grounder
         self._last_prewarm_t: float = -1e9
         self._prewarmed_ax: list[dict] | None = None
         self._prewarmed_ax_t: float = -1e9
@@ -312,6 +315,7 @@ class Resolver:
             "ax": 0,
             "jev_dom_choice": 0,
             "ax_choice": 0,
+            "som": 0,
             "grounder": 0,
             "miss": 0,
             "prewarms": 0,
@@ -610,8 +614,32 @@ class Resolver:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
 
-        # Tier 2: Pixel/ROI vision grounder on newest frame
+        # Tier 1.8: Set-of-Mark visual tagging hybrid grounder (canvas/WebGL/image/non-DOM UI)
         frame = self.frame()
+        if self.som_grounder is not None and frame is not None:
+            try:
+                async with asyncio.timeout(8):
+                    som = await self.som_grounder.locate(target, frame, ax_elements=cands)
+            except Exception:
+                som = None
+            if som is not None:
+                self.stats["som"] += 1
+                return Found(
+                    som.x,
+                    som.y,
+                    som.box.label or target,
+                    f"som:{som.picker}",
+                    (time.perf_counter() - t0) * 1000,
+                    som.confidence,
+                    som.box.role,
+                    candidate={
+                        "role": som.box.role,
+                        "label": som.box.label or target,
+                        "source": f"som:{som.box.source}",
+                    },
+                )
+
+        # Tier 2: Pixel/ROI vision grounder on newest frame
         if self.grounder is not None and frame is not None:
             try:
                 async with asyncio.timeout(15):

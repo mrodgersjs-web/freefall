@@ -1515,9 +1515,16 @@ class Session:
                 from pathlib import Path
 
                 from ..live.jev_memory import JevSelectorMemory
+                from ..live.som_grounder import SomGrounder
                 from ..routines import RoutineStore
 
                 sel_mem = JevSelectorMemory(path=Path(cfg.data_dir).expanduser() / "jev_selectors.json")
+                som_decider = visual_decider if visual_decider is not None else decider
+                som_grounder = (
+                    SomGrounder(decider=som_decider, picker_order=("gemini-decision-2",))
+                    if som_decider is not None and not getattr(som_decider, "text_only", True)
+                    else None
+                )
                 resolver = Resolver(
                     ax,
                     grounder,
@@ -1528,6 +1535,7 @@ class Session:
                     browser=browser,
                     selector_memory=sel_mem,
                     scope_fn=lambda: self.target_app or str(self.client_state.get("frontmost_app") or ""),
+                    som_grounder=som_grounder,
                 )
                 agent = LiveAgent(
                     self,
