@@ -609,11 +609,13 @@ class JevBrowserBridge:
         return None
 
     async def _unix_request(self, sock_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock_path)), timeout=self.timeout_s)
+        async with asyncio.timeout(self.timeout_s):
+            reader, writer = await asyncio.open_unix_connection(str(sock_path))
         try:
             writer.write((json.dumps(payload) + "\n").encode("utf-8"))
             await writer.drain()
-            raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout_s)
+            async with asyncio.timeout(self.timeout_s):
+                raw = await reader.readline()
             if not raw:
                 raise RuntimeError("browser-harness socket closed without response")
             data = json.loads(raw.decode("utf-8"))
@@ -689,7 +691,8 @@ class JevBrowserBridge:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"CDP {method} timed out")
-            raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+            async with asyncio.timeout(rem):
+                raw = await ws.recv()
             msg = json.loads(raw)
             if msg.get("id") == rid:
                 if "error" in msg:

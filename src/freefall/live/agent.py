@@ -863,7 +863,7 @@ class LiveAgent:
         direct: JevDirectAction | None = None
         next_handle = last_dom_handle
         found_handle = getattr(matched_found, "handle", None) if matched_found is not None else None
-        has_browser = getattr(self.resolver, "browser", None) is not None
+        has_browser = getattr(getattr(self, "resolver", None), "browser", None) is not None
         if p.verb == "click" and found_handle is not None:
             direct = JevDirectAction(action="click", handle=found_handle, x=p.args["x"], y=p.args["y"])
             next_handle = found_handle if (found_handle.editable or found_handle.kind == "select") else None
@@ -888,7 +888,7 @@ class LiveAgent:
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
         resolved, err, direct, next_dom = await self._resolve_line_with_action(
-            line, last_dom_handle=self._last_dom_handle
+            line, last_dom_handle=getattr(self, "_last_dom_handle", None)
         )
         self._resolved_direct_action = direct
         self._resolved_next_dom = next_dom
@@ -926,7 +926,7 @@ class LiveAgent:
                     }
                 for line in batch:
                     self._resolved_direct_action = None
-                    self._resolved_next_dom = self._last_dom_handle
+                    self._resolved_next_dom = getattr(self, "_last_dom_handle", None)
                     self._resolved_click_target = None
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
@@ -964,7 +964,7 @@ class LiveAgent:
                         return {"ok": False, "done": done, "error": status}
                     if click_target is not None:
                         phrase, found_hit = click_target
-                        record_fn = getattr(self.resolver, "record_verified_anchor", None)
+                        record_fn = getattr(getattr(self, "resolver", None), "record_verified_anchor", None)
                         if callable(record_fn):
                             record_fn(phrase, found_hit)
                     self._last_dom_handle = next_dom

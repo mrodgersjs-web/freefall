@@ -251,6 +251,36 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
 
 
 @functools.lru_cache(maxsize=64)
+def _system_prompt_cached(
+    space: str,
+    pointer: bool,
+    elements: bool,
+    guide: bool,
+    platform: str,
+    language: str,
+    app_client: bool,
+    draw: bool,
+    draw_visible: bool,
+) -> str:
+    prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if app_client and not guide and platform == "macos":
+        prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
+            "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if not draw:
+        prompt = prompt.replace(DRAW_SECTION, "")
+    if space == "norm1000":
+        prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+        if guide:
+            prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
+    seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
+    if guide:
+        el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+        return prompt + el + seen + _language_hint(language)
+    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+
+
 def system_prompt(
     space: str = "pixels",
     *,
@@ -281,24 +311,17 @@ def system_prompt(
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
     """
-    platform = resolve_platform(platform)
-    prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
-    if app_client and not guide and platform == "macos":
-        prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
-            "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
-        )
-    if not draw:
-        prompt = prompt.replace(DRAW_SECTION, "")
-    if space == "norm1000":
-        prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
-        if guide:
-            prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
-    seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
-    if guide:
-        el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language)
-    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return _system_prompt_cached(
+        space,
+        pointer,
+        elements,
+        guide,
+        resolve_platform(platform),
+        language,
+        app_client,
+        draw,
+        draw_visible,
+    )
 
 
 def split_context(

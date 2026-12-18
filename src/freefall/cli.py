@@ -133,6 +133,7 @@ def _key_vendor(spec: str) -> str | None:
         "parakeet",
         "canary",
         "whisper",
+        "cascade",
     }:
         return None
     if vendor == "structured":
@@ -143,6 +144,7 @@ def _key_vendor(spec: str) -> str | None:
         "openai-decisions": "openai",
         "decisions": "openai",
         "jev": "typesafe",
+        "google-jev": "gemini",
         "gemini-decision": "gemini",
         "claude": "anthropic",
         "google": "gemini",
