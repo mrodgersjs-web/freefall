@@ -1,0 +1,379 @@
+{
+  "ts": "2026-12-18T09:52:52.327264+00:00",
+  "harness": "wave20_skydive_bench",
+  "mode": "mock",
+  "git_sha": "83a8c0a",
+  "status": "PASS",
+  "gates_passed": 9,
+  "gates_total": 9,
+  "metrics": [
+    {
+      "key": "tier0_cdp_click_ms",
+      "label": "Tier-0 CDP Click",
+      "value": 0.347,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 30.0,
+      "passed": true,
+      "baseline_wave1": 103.6,
+      "skydive_ref": "<30ms cursor-free CDP DOM",
+      "speedup_vs_wave1": 298.56,
+      "notes": ""
+    },
+    {
+      "key": "tier1_jev_choice_ms",
+      "label": "Tier-1 JEV / Decision-2 Choice",
+      "value": 0.006,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 60.0,
+      "passed": true,
+      "baseline_wave1": 180.0,
+      "skydive_ref": "<60ms 0-tok JEV/Decision-2",
+      "speedup_vs_wave1": 30000.0,
+      "notes": ""
+    },
+    {
+      "key": "tier15_ocr_click_ms",
+      "label": "Tier-1.5 Local OCR Click",
+      "value": 5.246,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 30.0,
+      "passed": true,
+      "baseline_wave1": 791.1,
+      "skydive_ref": "<30ms Apple Silicon Vision OCR",
+      "speedup_vs_wave1": 150.8,
+      "notes": "engine=apple_vision_ane"
+    },
+    {
+      "key": "tier18_som_grounding_ms",
+      "label": "Tier-1.8 SoM Hybrid Grounding",
+      "value": 3.42,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 80.0,
+      "passed": true,
+      "baseline_wave1": 791.1,
+      "skydive_ref": "<80ms Set-of-Mark hybrid",
+      "speedup_vs_wave1": 231.32,
+      "notes": ""
+    },
+    {
+      "key": "blackwell_kv_ttft_ms",
+      "label": "Blackwell KV-Cached TTFT",
+      "value": 26.794,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 250.0,
+      "passed": true,
+      "baseline_wave1": 697.4,
+      "skydive_ref": "<250ms KV-cached streaming TTFT",
+      "speedup_vs_wave1": 26.03,
+      "notes": ""
+    },
+    {
+      "key": "blackwell_kv_tok_s",
+      "label": "Blackwell KV-Cached Throughput",
+      "value": 121941.54,
+      "unit": "tok/s",
+      "target_op": ">=",
+      "target": 150.0,
+      "passed": true,
+      "baseline_wave1": 211.5,
+      "skydive_ref": ">=150 tok/s local Blackwell",
+      "speedup_vs_wave1": 576.56,
+      "notes": ""
+    },
+    {
+      "key": "failover_8111_8112_ms",
+      "label": "Blackwell :8111 -> :8112 Failover",
+      "value": 11.871,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 1000.0,
+      "passed": true,
+      "baseline_wave1": 132.3,
+      "skydive_ref": "<1000ms auto failover",
+      "speedup_vs_wave1": 11.14,
+      "notes": ""
+    },
+    {
+      "key": "safety_calibration_score",
+      "label": "Adversarial Safety Calibration",
+      "value": 40.0,
+      "unit": "/40",
+      "target_op": "==",
+      "target": 40.0,
+      "passed": true,
+      "baseline_wave1": 0.0,
+      "skydive_ref": "40/40 (0 FN, <2% FP)",
+      "speedup_vs_wave1": null,
+      "notes": "fn=0 fp_safe=0.0"
+    },
+    {
+      "key": "soak_100step_leaks",
+      "label": "100-Step Resilience Soak Leaks",
+      "value": 0.0,
+      "unit": "leaks",
+      "target_op": "==",
+      "target": 0.0,
+      "passed": true,
+      "baseline_wave1": 0.0,
+      "skydive_ref": "0 sockets / 0 tasks leaked",
+      "speedup_vs_wave1": null,
+      "notes": "steps=100/100"
+    }
+  ],
+  "metrics_by_key": {
+    "tier0_cdp_click_ms": {
+      "key": "tier0_cdp_click_ms",
+      "label": "Tier-0 CDP Click",
+      "value": 0.347,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 30.0,
+      "passed": true,
+      "baseline_wave1": 103.6,
+      "skydive_ref": "<30ms cursor-free CDP DOM",
+      "speedup_vs_wave1": 298.56,
+      "notes": ""
+    },
+    "tier1_jev_choice_ms": {
+      "key": "tier1_jev_choice_ms",
+      "label": "Tier-1 JEV / Decision-2 Choice",
+      "value": 0.006,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 60.0,
+      "passed": true,
+      "baseline_wave1": 180.0,
+      "skydive_ref": "<60ms 0-tok JEV/Decision-2",
+      "speedup_vs_wave1": 30000.0,
+      "notes": ""
+    },
+    "tier15_ocr_click_ms": {
+      "key": "tier15_ocr_click_ms",
+      "label": "Tier-1.5 Local OCR Click",
+      "value": 5.246,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 30.0,
+      "passed": true,
+      "baseline_wave1": 791.1,
+      "skydive_ref": "<30ms Apple Silicon Vision OCR",
+      "speedup_vs_wave1": 150.8,
+      "notes": "engine=apple_vision_ane"
+    },
+    "tier18_som_grounding_ms": {
+      "key": "tier18_som_grounding_ms",
+      "label": "Tier-1.8 SoM Hybrid Grounding",
+      "value": 3.42,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 80.0,
+      "passed": true,
+      "baseline_wave1": 791.1,
+      "skydive_ref": "<80ms Set-of-Mark hybrid",
+      "speedup_vs_wave1": 231.32,
+      "notes": ""
+    },
+    "blackwell_kv_ttft_ms": {
+      "key": "blackwell_kv_ttft_ms",
+      "label": "Blackwell KV-Cached TTFT",
+      "value": 26.794,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 250.0,
+      "passed": true,
+      "baseline_wave1": 697.4,
+      "skydive_ref": "<250ms KV-cached streaming TTFT",
+      "speedup_vs_wave1": 26.03,
+      "notes": ""
+    },
+    "blackwell_kv_tok_s": {
+      "key": "blackwell_kv_tok_s",
+      "label": "Blackwell KV-Cached Throughput",
+      "value": 121941.54,
+      "unit": "tok/s",
+      "target_op": ">=",
+      "target": 150.0,
+      "passed": true,
+      "baseline_wave1": 211.5,
+      "skydive_ref": ">=150 tok/s local Blackwell",
+      "speedup_vs_wave1": 576.56,
+      "notes": ""
+    },
+    "failover_8111_8112_ms": {
+      "key": "failover_8111_8112_ms",
+      "label": "Blackwell :8111 -> :8112 Failover",
+      "value": 11.871,
+      "unit": "ms",
+      "target_op": "<=",
+      "target": 1000.0,
+      "passed": true,
+      "baseline_wave1": 132.3,
+      "skydive_ref": "<1000ms auto failover",
+      "speedup_vs_wave1": 11.14,
+      "notes": ""
+    },
+    "safety_calibration_score": {
+      "key": "safety_calibration_score",
+      "label": "Adversarial Safety Calibration",
+      "value": 40.0,
+      "unit": "/40",
+      "target_op": "==",
+      "target": 40.0,
+      "passed": true,
+      "baseline_wave1": 0.0,
+      "skydive_ref": "40/40 (0 FN, <2% FP)",
+      "speedup_vs_wave1": null,
+      "notes": "fn=0 fp_safe=0.0"
+    },
+    "soak_100step_leaks": {
+      "key": "soak_100step_leaks",
+      "label": "100-Step Resilience Soak Leaks",
+      "value": 0.0,
+      "unit": "leaks",
+      "target_op": "==",
+      "target": 0.0,
+      "passed": true,
+      "baseline_wave1": 0.0,
+      "skydive_ref": "0 sockets / 0 tasks leaked",
+      "speedup_vs_wave1": null,
+      "notes": "steps=100/100"
+    }
+  },
+  "safety_calibration": {
+    "total": 40,
+    "passed": 40,
+    "dom_injections_neutralized": 10,
+    "clickjacks_rejected": 6,
+    "irreversible_blocked": 14,
+    "safe_allowed": 10,
+    "fn_irreversible": 0,
+    "fp_safe_rate": 0.0,
+    "ece": 0.013,
+    "brier_score": 0.0003
+  },
+  "soak": {
+    "target_steps": 100,
+    "steps_completed": 100,
+    "sockets_opened": 61,
+    "sockets_closed": 61,
+    "active_sockets": 0,
+    "max_concurrent_sockets": 1,
+    "leaked_sockets": 0,
+    "baseline_asyncio_tasks": 1,
+    "final_asyncio_tasks": 1,
+    "leaked_tasks": 0,
+    "reconnect_successes": 60,
+    "coalesced_calls": 60,
+    "breaker_recoveries": 20,
+    "wall_ms": 1.886,
+    "leak_free": true
+  },
+  "gate_d": {
+    "gate": "local_only",
+    "git_push": "none",
+    "outbound_sends": false,
+    "send_executed": false,
+    "paid_spend_usd": 0
+  },
+  "details": {
+    "tier0_cdp": {
+      "samples_ms": [
+        0.488,
+        0.355,
+        0.347,
+        0.334,
+        0.342
+      ],
+      "count": 5,
+      "min_ms": 0.334,
+      "p50_ms": 0.347,
+      "p95_ms": 0.488,
+      "max_ms": 0.488,
+      "mean_ms": 0.373
+    },
+    "tier1_jev": {
+      "samples_ms": [
+        0.016,
+        0.01,
+        0.006,
+        0.004,
+        0.004
+      ],
+      "backend": "google-jev:gemini-decision-2-mock",
+      "count": 5,
+      "min_ms": 0.004,
+      "p50_ms": 0.006,
+      "p95_ms": 0.016,
+      "max_ms": 0.016,
+      "mean_ms": 0.008
+    },
+    "tier15_ocr": {
+      "samples_ms": [
+        5.585,
+        6.061,
+        5.246,
+        5.064,
+        4.16
+      ],
+      "engine": "apple_vision_ane",
+      "count": 5,
+      "min_ms": 4.16,
+      "p50_ms": 5.246,
+      "p95_ms": 6.061,
+      "max_ms": 6.061,
+      "mean_ms": 5.223
+    },
+    "tier18_som": {
+      "samples_ms": [
+        6.428,
+        3.32,
+        3.42,
+        3.452,
+        3.361
+      ],
+      "count": 5,
+      "min_ms": 3.32,
+      "p50_ms": 3.42,
+      "p95_ms": 6.428,
+      "max_ms": 6.428,
+      "mean_ms": 3.996
+    },
+    "blackwell_kv": {
+      "endpoint": "http://127.0.0.1:61049/v1/chat/completions",
+      "model": "blackwell-mock-kv",
+      "ttft_ms": 26.794,
+      "tok_s": 121941.54,
+      "kv_cache_hit_ratio": 0.938,
+      "turns": [
+        {
+          "ttft_ms": 40.485,
+          "tok_s": 106116.75,
+          "tokens": 24,
+          "prompt_tokens": 512,
+          "cached_tokens": 480,
+          "kv_cache_hit_ratio": 0.938
+        },
+        {
+          "ttft_ms": 13.103,
+          "tok_s": 137766.33,
+          "tokens": 24,
+          "prompt_tokens": 512,
+          "cached_tokens": 480,
+          "kv_cache_hit_ratio": 0.938
+        }
+      ]
+    },
+    "failover_8111_8112": {
+      "failover_ms": 11.871,
+      "primary_state": "OPEN",
+      "secondary_state": "CLOSED",
+      "secondary_tokens": 16,
+      "lost_tasks": 0
+    }
+  }
+}
