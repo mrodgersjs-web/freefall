@@ -649,8 +649,9 @@ class LiveAgent:
         return pcm
 
     def _record_turn_latency(self) -> None:
-        if not self._turn_responded and self._last_user_end_t is not None:
-            dt_ms = max(0.0, (self.s.clock.now() - self._last_user_end_t) * 1000.0)
+        last_end = getattr(self, "_last_user_end_t", None)
+        if not getattr(self, "_turn_responded", True) and last_end is not None:
+            dt_ms = max(0.0, (self.s.clock.now() - last_end) * 1000.0)
             self.metrics.turn_latencies_ms.append(round(dt_ms, 2))
             self._turn_responded = True
 
@@ -963,7 +964,11 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
-            await self.emit_audio_flush(reason="interrupted")
+            if self.playing_until > NOT_PLAYING or self.jitter.buffered_ms > 0 or self.jitter.stats.get("bytes_in", 0) > 0:
+                await self.emit_audio_flush(reason="interrupted")
+            else:
+                self.playing_until = NOT_PLAYING
+                self.agent_text = ""
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":

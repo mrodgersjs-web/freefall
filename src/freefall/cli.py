@@ -861,7 +861,7 @@ def cmd_doctor(args) -> int:
         )
         for name, st in diag["fleet"].items():
             lat_s = f"{st['last_latency_ms']}ms" if st["last_latency_ms"] is not None else "n/a"
-            print_report(f"{st['state']} (latency={lat_s})", first=f"  {name:<19}", rest=" " * 21)
+            print_report(f"{st['state']} (latency={lat_s})", first=f"  {name:<21}", rest=" " * 23)
     failed_pings = []
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")

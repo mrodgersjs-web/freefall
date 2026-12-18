@@ -76,7 +76,9 @@
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query"
+          "live.state", "live.transcript", "live.activity", "ax.query",
+          "audio_flush", "live.voice.fallback", "live.confirm.resolved", "live.worker.notice",
+          "worker.started", "worker.completed"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -114,7 +116,12 @@
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
-        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}}
+        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
+        {"if": {"properties": {"type": {"const": "audio_flush"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AudioFlush"}}}},
+        {"if": {"properties": {"type": {"const": "live.voice.fallback"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveVoiceFallback"}}}},
+        {"if": {"properties": {"type": {"const": "live.confirm.resolved"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveConfirmResolved"}}}},
+        {"if": {"properties": {"type": {"const": "live.worker.notice"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveWorkerNotice"}}}},
+        {"if": {"properties": {"type": {"enum": ["worker.started", "worker.completed"]}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/WorkerEvent"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -535,6 +542,80 @@
       "type": "object", "required": ["query_id"], "additionalProperties": false,
       "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
       "examples": [{"query_id": "ax_1"}]
+    },
+    "AudioFlush": {
+      "x-events": ["audio_flush"], "x-direction": "brain-to-client",
+      "description": "Deterministic 24kHz PCM playback flush emitted on barge-in or voice interruption.",
+      "type": "object", "required": ["seq", "generation", "reason", "flush_ms", "dropped_ms", "preroll_retained_bytes"], "additionalProperties": false,
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "generation": {"type": "integer", "minimum": 1},
+        "reason": {"type": "string"},
+        "flush_ms": {"type": "number", "minimum": 0},
+        "dropped_ms": {"type": "number", "minimum": 0},
+        "preroll_retained_bytes": {"type": "integer", "minimum": 0}
+      },
+      "examples": [{"seq": 1, "generation": 1, "reason": "barge_in", "flush_ms": 0.4, "dropped_ms": 40.0, "preroll_retained_bytes": 2880}]
+    },
+    "LiveVoiceFallback": {
+      "x-events": ["live.voice.fallback"], "x-direction": "brain-to-client",
+      "description": "Automatic fallback notice when cloud duplex voice transitions to local Whisper + Kokoro.",
+      "type": "object", "required": ["from_backend", "asr", "tts", "reason", "buffered_bytes", "recovered_text", "transition_ms"], "additionalProperties": false,
+      "properties": {
+        "from_backend": {"type": "string"},
+        "asr": {"type": "string"},
+        "tts": {"type": "string"},
+        "reason": {"type": "string"},
+        "buffered_bytes": {"type": "integer", "minimum": 0},
+        "recovered_text": {"type": "string"},
+        "transition_ms": {"type": "number", "minimum": 0}
+      },
+      "examples": [{"from_backend": "gemini-duplex:gemini-live-duplex-1", "asr": "whisper:18092", "tts": "kokoro:18093", "reason": "cloud_voice_dropped", "buffered_bytes": 4800, "recovered_text": "click submit", "transition_ms": 14.2}]
+    },
+    "LiveConfirmResolved": {
+      "x-events": ["live.confirm.resolved"], "x-direction": "brain-to-client",
+      "description": "Outcome of a spoken confirmation micro-turn resolved via JEV/Gemini Decision predicate.",
+      "type": "object", "required": ["confirm_id", "approved", "via", "ms"], "additionalProperties": false,
+      "properties": {
+        "confirm_id": {"type": "string"},
+        "approved": {"type": "boolean"},
+        "via": {"type": "string"},
+        "ms": {"type": "number", "minimum": 0}
+      },
+      "examples": [{"confirm_id": "conf_1", "approved": true, "via": "voice_predicate", "ms": 18.5}]
+    },
+    "LiveWorkerNotice": {
+      "x-events": ["live.worker.notice"], "x-direction": "brain-to-client",
+      "description": "Concise voice/HUD completion notification for a delegated background worker.",
+      "type": "object", "required": ["worker_id", "task_id", "status", "text"], "additionalProperties": false,
+      "properties": {
+        "worker_id": {"type": "string"},
+        "task_id": {"type": ["integer", "string", "null"]},
+        "status": {"type": "string"},
+        "text": {"type": "string"}
+      },
+      "examples": [{"worker_id": "w_1", "task_id": 2, "status": "done", "text": "Background task #2 finished."}]
+    },
+    "WorkerEvent": {
+      "x-events": ["worker.started", "worker.completed"], "x-direction": "brain-to-client",
+      "description": "Lifecycle event emitted when a background parallel worker starts or finishes.",
+      "type": "object", "required": ["worker_id", "status"], "additionalProperties": false,
+      "properties": {
+        "worker_id": {"type": "string"},
+        "task_id": {"type": ["integer", "string", "null"]},
+        "text": {"type": "string"},
+        "isolation": {"type": "string"},
+        "status": {"type": "string"},
+        "steps_used": {"type": "integer", "minimum": 0},
+        "max_steps": {"type": "integer", "minimum": 0},
+        "summary": {"type": "string"},
+        "elapsed_ms": {"type": "number", "minimum": 0},
+        "tab_id": {"type": ["string", "null"]},
+        "target_app": {"type": ["string", "null"]},
+        "error": {"type": "string"},
+        "notice": {"type": "string"}
+      },
+      "examples": [{"worker_id": "w_1", "task_id": 2, "text": "check flights", "isolation": "cdp_tab", "status": "done", "steps_used": 3, "max_steps": 12, "summary": "Found 2 nonstop options", "elapsed_ms": 420.0, "notice": "Background task #2 finished."}]
     }
   }
 }

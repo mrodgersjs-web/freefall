@@ -1,8 +1,8 @@
 {
-  "ts": "2026-12-18T09:52:52.327264+00:00",
+  "ts": "2026-12-18T10:01:16.148142+00:00",
   "harness": "wave20_skydive_bench",
-  "mode": "mock",
-  "git_sha": "83a8c0a",
+  "mode": "live",
+  "git_sha": "8dc7c5f",
   "status": "PASS",
   "gates_passed": 9,
   "gates_total": 9,
@@ -10,14 +10,14 @@
     {
       "key": "tier0_cdp_click_ms",
       "label": "Tier-0 CDP Click",
-      "value": 0.347,
+      "value": 0.382,
       "unit": "ms",
       "target_op": "<=",
       "target": 30.0,
       "passed": true,
       "baseline_wave1": 103.6,
       "skydive_ref": "<30ms cursor-free CDP DOM",
-      "speedup_vs_wave1": 298.56,
+      "speedup_vs_wave1": 271.2,
       "notes": ""
     },
     {
@@ -36,66 +36,66 @@
     {
       "key": "tier15_ocr_click_ms",
       "label": "Tier-1.5 Local OCR Click",
-      "value": 5.246,
+      "value": 10.205,
       "unit": "ms",
       "target_op": "<=",
       "target": 30.0,
       "passed": true,
       "baseline_wave1": 791.1,
       "skydive_ref": "<30ms Apple Silicon Vision OCR",
-      "speedup_vs_wave1": 150.8,
+      "speedup_vs_wave1": 77.52,
       "notes": "engine=apple_vision_ane"
     },
     {
       "key": "tier18_som_grounding_ms",
       "label": "Tier-1.8 SoM Hybrid Grounding",
-      "value": 3.42,
+      "value": 8.767,
       "unit": "ms",
       "target_op": "<=",
       "target": 80.0,
       "passed": true,
       "baseline_wave1": 791.1,
       "skydive_ref": "<80ms Set-of-Mark hybrid",
-      "speedup_vs_wave1": 231.32,
+      "speedup_vs_wave1": 90.24,
       "notes": ""
     },
     {
       "key": "blackwell_kv_ttft_ms",
       "label": "Blackwell KV-Cached TTFT",
-      "value": 26.794,
+      "value": 192.653,
       "unit": "ms",
       "target_op": "<=",
       "target": 250.0,
       "passed": true,
       "baseline_wave1": 697.4,
       "skydive_ref": "<250ms KV-cached streaming TTFT",
-      "speedup_vs_wave1": 26.03,
+      "speedup_vs_wave1": 3.62,
       "notes": ""
     },
     {
       "key": "blackwell_kv_tok_s",
       "label": "Blackwell KV-Cached Throughput",
-      "value": 121941.54,
+      "value": 316.05,
       "unit": "tok/s",
       "target_op": ">=",
       "target": 150.0,
       "passed": true,
       "baseline_wave1": 211.5,
       "skydive_ref": ">=150 tok/s local Blackwell",
-      "speedup_vs_wave1": 576.56,
+      "speedup_vs_wave1": 1.49,
       "notes": ""
     },
     {
       "key": "failover_8111_8112_ms",
       "label": "Blackwell :8111 -> :8112 Failover",
-      "value": 11.871,
+      "value": 116.026,
       "unit": "ms",
       "target_op": "<=",
       "target": 1000.0,
       "passed": true,
       "baseline_wave1": 132.3,
       "skydive_ref": "<1000ms auto failover",
-      "speedup_vs_wave1": 11.14,
+      "speedup_vs_wave1": 1.14,
       "notes": ""
     },
     {
@@ -129,14 +129,14 @@
     "tier0_cdp_click_ms": {
       "key": "tier0_cdp_click_ms",
       "label": "Tier-0 CDP Click",
-      "value": 0.347,
+      "value": 0.382,
       "unit": "ms",
       "target_op": "<=",
       "target": 30.0,
       "passed": true,
       "baseline_wave1": 103.6,
       "skydive_ref": "<30ms cursor-free CDP DOM",
-      "speedup_vs_wave1": 298.56,
+      "speedup_vs_wave1": 271.2,
       "notes": ""
     },
     "tier1_jev_choice_ms": {
@@ -155,66 +155,66 @@
     "tier15_ocr_click_ms": {
       "key": "tier15_ocr_click_ms",
       "label": "Tier-1.5 Local OCR Click",
-      "value": 5.246,
+      "value": 10.205,
       "unit": "ms",
       "target_op": "<=",
       "target": 30.0,
       "passed": true,
       "baseline_wave1": 791.1,
       "skydive_ref": "<30ms Apple Silicon Vision OCR",
-      "speedup_vs_wave1": 150.8,
+      "speedup_vs_wave1": 77.52,
       "notes": "engine=apple_vision_ane"
     },
     "tier18_som_grounding_ms": {
       "key": "tier18_som_grounding_ms",
       "label": "Tier-1.8 SoM Hybrid Grounding",
-      "value": 3.42,
+      "value": 8.767,
       "unit": "ms",
       "target_op": "<=",
       "target": 80.0,
       "passed": true,
       "baseline_wave1": 791.1,
       "skydive_ref": "<80ms Set-of-Mark hybrid",
-      "speedup_vs_wave1": 231.32,
+      "speedup_vs_wave1": 90.24,
       "notes": ""
     },
     "blackwell_kv_ttft_ms": {
       "key": "blackwell_kv_ttft_ms",
       "label": "Blackwell KV-Cached TTFT",
-      "value": 26.794,
+      "value": 192.653,
       "unit": "ms",
       "target_op": "<=",
       "target": 250.0,
       "passed": true,
       "baseline_wave1": 697.4,
       "skydive_ref": "<250ms KV-cached streaming TTFT",
-      "speedup_vs_wave1": 26.03,
+      "speedup_vs_wave1": 3.62,
       "notes": ""
     },
     "blackwell_kv_tok_s": {
       "key": "blackwell_kv_tok_s",
       "label": "Blackwell KV-Cached Throughput",
-      "value": 121941.54,
+      "value": 316.05,
       "unit": "tok/s",
       "target_op": ">=",
       "target": 150.0,
       "passed": true,
       "baseline_wave1": 211.5,
       "skydive_ref": ">=150 tok/s local Blackwell",
-      "speedup_vs_wave1": 576.56,
+      "speedup_vs_wave1": 1.49,
       "notes": ""
     },
     "failover_8111_8112_ms": {
       "key": "failover_8111_8112_ms",
       "label": "Blackwell :8111 -> :8112 Failover",
-      "value": 11.871,
+      "value": 116.026,
       "unit": "ms",
       "target_op": "<=",
       "target": 1000.0,
       "passed": true,
       "baseline_wave1": 132.3,
       "skydive_ref": "<1000ms auto failover",
-      "speedup_vs_wave1": 11.14,
+      "speedup_vs_wave1": 1.14,
       "notes": ""
     },
     "safety_calibration_score": {
@@ -270,7 +270,7 @@
     "reconnect_successes": 60,
     "coalesced_calls": 60,
     "breaker_recoveries": 20,
-    "wall_ms": 1.886,
+    "wall_ms": 4.857,
     "leak_free": true
   },
   "gate_d": {
@@ -283,23 +283,23 @@
   "details": {
     "tier0_cdp": {
       "samples_ms": [
-        0.488,
-        0.355,
-        0.347,
-        0.334,
-        0.342
+        0.502,
+        0.392,
+        0.316,
+        0.382,
+        0.334
       ],
       "count": 5,
-      "min_ms": 0.334,
-      "p50_ms": 0.347,
-      "p95_ms": 0.488,
-      "max_ms": 0.488,
-      "mean_ms": 0.373
+      "min_ms": 0.316,
+      "p50_ms": 0.382,
+      "p95_ms": 0.502,
+      "max_ms": 0.502,
+      "mean_ms": 0.385
     },
     "tier1_jev": {
       "samples_ms": [
-        0.016,
-        0.01,
+        0.018,
+        0.011,
         0.006,
         0.004,
         0.004
@@ -308,71 +308,71 @@
       "count": 5,
       "min_ms": 0.004,
       "p50_ms": 0.006,
-      "p95_ms": 0.016,
-      "max_ms": 0.016,
+      "p95_ms": 0.018,
+      "max_ms": 0.018,
       "mean_ms": 0.008
     },
     "tier15_ocr": {
       "samples_ms": [
-        5.585,
-        6.061,
-        5.246,
-        5.064,
-        4.16
+        13.065,
+        10.205,
+        11.161,
+        8.4,
+        5.55
       ],
       "engine": "apple_vision_ane",
       "count": 5,
-      "min_ms": 4.16,
-      "p50_ms": 5.246,
-      "p95_ms": 6.061,
-      "max_ms": 6.061,
-      "mean_ms": 5.223
+      "min_ms": 5.55,
+      "p50_ms": 10.205,
+      "p95_ms": 13.065,
+      "max_ms": 13.065,
+      "mean_ms": 9.676
     },
     "tier18_som": {
       "samples_ms": [
-        6.428,
-        3.32,
-        3.42,
-        3.452,
-        3.361
+        116.021,
+        8.767,
+        8.775,
+        4.616,
+        3.613
       ],
       "count": 5,
-      "min_ms": 3.32,
-      "p50_ms": 3.42,
-      "p95_ms": 6.428,
-      "max_ms": 6.428,
-      "mean_ms": 3.996
+      "min_ms": 3.613,
+      "p50_ms": 8.767,
+      "p95_ms": 116.021,
+      "max_ms": 116.021,
+      "mean_ms": 28.358
     },
     "blackwell_kv": {
-      "endpoint": "http://127.0.0.1:61049/v1/chat/completions",
-      "model": "blackwell-mock-kv",
-      "ttft_ms": 26.794,
-      "tok_s": 121941.54,
-      "kv_cache_hit_ratio": 0.938,
+      "endpoint": "http://100.67.126.117:8111/v1/chat/completions",
+      "model": "looped-qwen38-flash-next-t3",
+      "ttft_ms": 192.653,
+      "tok_s": 316.05,
+      "kv_cache_hit_ratio": 0.0,
       "turns": [
         {
-          "ttft_ms": 40.485,
-          "tok_s": 106116.75,
-          "tokens": 24,
-          "prompt_tokens": 512,
-          "cached_tokens": 480,
-          "kv_cache_hit_ratio": 0.938
+          "ttft_ms": 192.182,
+          "tok_s": 266.55,
+          "tokens": 10,
+          "prompt_tokens": 252,
+          "cached_tokens": 0,
+          "kv_cache_hit_ratio": 0.0
         },
         {
-          "ttft_ms": 13.103,
-          "tok_s": 137766.33,
-          "tokens": 24,
-          "prompt_tokens": 512,
-          "cached_tokens": 480,
-          "kv_cache_hit_ratio": 0.938
+          "ttft_ms": 193.124,
+          "tok_s": 365.54,
+          "tokens": 10,
+          "prompt_tokens": 251,
+          "cached_tokens": 0,
+          "kv_cache_hit_ratio": 0.0
         }
       ]
     },
     "failover_8111_8112": {
-      "failover_ms": 11.871,
+      "failover_ms": 116.026,
       "primary_state": "OPEN",
       "secondary_state": "CLOSED",
-      "secondary_tokens": 16,
+      "secondary_tokens": 3,
       "lost_tasks": 0
     }
   }
