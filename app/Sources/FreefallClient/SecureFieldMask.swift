@@ -690,7 +690,27 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .screen(let front): if let front { enableManualAccessibility(pid: front) }
             case .app(let pid): enableManualAccessibility(pid: pid)
             }
+            // Public #1855: AX elements of our own process are served
+            // in-process, so asking them from this queue evaluates
+            // AttributeGraph off the main thread while layout holds its
+            // lock — a deadlock the AX messaging timeout cannot interrupt.
+            // As with the scan (#1280) our own tree is probed on main.
+            if probeOnMain(scope), !Thread.isMainThread {
+                var out = FocusedField.unknown
+                DispatchQueue.main.sync { out = focusedField(scope, liveAX) }
+                return out
+            }
             return focusedField(scope, liveAX)
+        }
+    }
+
+    /// Whether `probeFocused` must ask on the main thread: the focus can be
+    /// in our own windows — the scope names our pid, or names no pid while
+    /// our popover is the active app.
+    static func probeOnMain(_ scope: Scope) -> Bool {
+        switch scope {
+        case .app(let pid): return pid == getpid()
+        case .screen(let front): return front == getpid() || (front == nil && NSApp?.isActive == true)
         }
     }
 

@@ -96,3 +96,42 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
 }
+
+@Test func anUnfinishedRecordOfAnotherSessionIsStoppedLocally() {
+    // Public #1855: quit mid-task, relaunch — the record kept "active",
+    // sat under Now with a running timer, and Stop could not reach it.
+    let start = Date(timeIntervalSince1970: 1000)
+    var tasks = [
+        TaskRecord(id: "stale", run: "old/1", title: "Interrupted", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "queued", run: "old/2", title: "Queued", state: "queued", started: start, mode: "guide"),
+        TaskRecord(id: "noRun", title: "Older", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "fine", run: "new/1", title: "Live", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "done", run: "old/3", title: "Done", state: "done", started: start, mode: "guide"),
+    ]
+    let end = Date(timeIntervalSince1970: 2000)
+    TaskBook.stopStale(&tasks, session: "new", now: end)
+    for id in ["stale", "queued", "noRun"] {
+        let t = tasks.first { $0.id == id }!
+        #expect(t.state == "stopped" && t.ended == end && t.notes.contains(TaskBook.staleNote))
+    }
+    #expect(tasks[3].state == "active" && tasks[3].ended == nil)
+    #expect(tasks[4].state == "done")
+
+    // A second pass changes nothing; the live record still stops normally.
+    TaskBook.stopStale(&tasks, session: "new", now: end.addingTimeInterval(9))
+    #expect(tasks.filter { $0.state == "stopped" }.count == 3)
+    TaskBook.update(TaskUpdated(taskID: "1", state: "stopped", title: "Live"), session: "new", mode: "guide", in: &tasks, now: end)
+    #expect(tasks.first { $0.id == "fine" }?.state == "stopped")
+}
+
+@Test func atLoadEveryUnfinishedRecordIsStale() {
+    // The load path passes nil: there is no session yet, so any unfinished
+    // record in history.json belongs to a run that already ended.
+    var tasks = [
+        TaskRecord(id: "a", run: "old/1", title: "A", state: "active", started: Date(), mode: "guide"),
+        TaskRecord(id: "b", run: "/1", title: "B", state: "queued", started: Date(), mode: "guide"),
+    ]
+    TaskBook.stopStale(&tasks, session: nil)
+    #expect(tasks[0].state == "stopped")
+    #expect(tasks[1].state == "stopped")  // run "/1" is a leftover too — nothing is live
+}

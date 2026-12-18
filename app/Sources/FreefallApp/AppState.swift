@@ -105,6 +105,27 @@ enum TaskBook {
         }
         return nil
     }
+
+    /// The note a locally-stopped stale record gets (#1855).
+    static let staleNote = "the app or the brain quit before this task finished"
+
+    /// Marks unfinished records of *other* sessions stopped. A task can only
+    /// be active or queued under a live session; whatever its session was,
+    /// it ended when that session ended. Without this a record left "active"
+    /// by an app or brain quit sits under Now forever and Stop cannot reach
+    /// it (public #1855).
+    static func stopStale(_ tasks: inout [TaskRecord], session: String?, now: Date = Date()) {
+        // nil means there is no session at all: every unfinished record is
+        // stale, including ones written under a nil session ("run" of "/n").
+        let prefix = session.map { run(session: $0, task: "") }
+        for i in tasks.indices
+        where (tasks[i].state == "active" || tasks[i].state == "queued")
+            && (prefix == nil || !(tasks[i].run?.hasPrefix(prefix!) ?? false)) {
+            tasks[i].state = "stopped"
+            if tasks[i].ended == nil { tasks[i].ended = now }
+            if !tasks[i].notes.contains(staleNote) { tasks[i].notes.append(staleNote) }
+        }
+    }
 }
 
 enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
@@ -519,6 +540,7 @@ final class AppState: ObservableObject {
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
+        TaskBook.stopStale(&tasks, session: brainSession)  // nothing is live yet at load
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -1176,6 +1198,9 @@ final class AppState: ObservableObject {
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
+        // A record of a session userStop cannot reach is stopped here too,
+        // or it would sit under Now forever (#1855).
+        TaskBook.stopStale(&tasks, session: brainSession)
         cancelFirstLook("Stopped before it finished.")
     }
 

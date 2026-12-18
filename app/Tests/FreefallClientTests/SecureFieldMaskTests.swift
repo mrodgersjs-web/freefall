@@ -328,4 +328,20 @@ import Testing
         }
         #expect(answered == .secure(Self.secureField))
     }
+
+    // MARK: Own pid (public #1855)
+
+    @Test func ourOwnTreeIsProbedOnMainOnly() {
+        // AX elements of our own process are served in-process: asked from
+        // the probe queue they evaluate AttributeGraph off main and can
+        // deadlock with layout. Own-pid scopes go through the main thread.
+        let own = getpid()
+        #expect(SecureFieldMask.probeOnMain(.app(own)))
+        #expect(SecureFieldMask.probeOnMain(.screen(front: own)))
+        #expect(!SecureFieldMask.probeOnMain(.app(own + 1)))
+        #expect(!SecureFieldMask.probeOnMain(.screen(front: own + 1)))
+        // No frontmost named: main only while our app is the active one —
+        // under `swift test` NSApp is nil, so this probe stays off main.
+        #expect(!SecureFieldMask.probeOnMain(.screen(front: nil)))
+    }
 }
