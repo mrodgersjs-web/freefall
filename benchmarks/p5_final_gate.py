@@ -29,7 +29,7 @@ from pathlib import Path
 
 SOCK = os.path.expanduser("~/.freefall/control-8765.sock")
 BENCH_LOG = Path.home() / ".rig/freefall-keeper/benchmarks.jsonl"
-OUT_JSON = Path(__file__).resolve().parent / "p5_final_gate.json"
+OUT_JSON = Path(__file__).resolve().parent / "rig" / "p5_final_gate.json"
 APP_BUNDLE = Path("/Applications/Freefall.app")
 APP_BIN = APP_BUNDLE / "Contents/MacOS/Freefall"
 

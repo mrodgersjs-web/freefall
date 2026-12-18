@@ -35,7 +35,7 @@ from freefall.types import DisplayGeometry, Frame
 
 SOCK = os.path.expanduser("~/.freefall/control-8765.sock")
 BENCH_LOG = Path.home() / ".rig/freefall-keeper/benchmarks.jsonl"
-OUT_JSON = Path(__file__).resolve().parent / "p4_50step_soak_results.json"
+OUT_JSON = Path(__file__).resolve().parent / "rig" / "p4_50step_soak_results.json"
 
 
 async def ctl(op: str, **kw) -> dict:
