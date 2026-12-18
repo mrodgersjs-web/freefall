@@ -62,7 +62,7 @@ public struct SpeechSettings: Equatable, Sendable {
         ("bf_emma", "Emma (British Female)"),
     ]
     public static let kokoroDefaultVoice = "af_heart"
-    public static let kokoroDefaultEndpoint = URL(string: "http://192.168.68.56:18093/v1/audio/speech")!
+    public static let kokoroDefaultEndpoint = URL(string: "http://100.100.57.82:18093/v1/audio/speech")!
 }
 
 public enum Speech {
