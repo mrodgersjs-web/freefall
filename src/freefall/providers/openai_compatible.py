@@ -7,9 +7,9 @@ from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
-from ..config import _is_loopback
+from ..config import _is_direct_lan, _is_loopback
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import client, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 OLLAMA_PORT = 11434
@@ -82,6 +82,22 @@ class OpenAICompatibleProvider:
         if self._key:
             h["authorization"] = f"Bearer {self._key}"
         return h
+
+    async def warm(self) -> None:
+        """Pre-open the keep-alive TCP socket for direct LAN/WireGuard servers."""
+        if not self.base_url:
+            return
+        try:
+            host = urlsplit(self.base_url).hostname
+        except ValueError:
+            return
+        if not _is_direct_lan(host):
+            return
+        await client(self.base_url).get(
+            f"{self.base_url.rstrip('/')}/models",
+            headers=self.headers(),
+            timeout=2.0,
+        )
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)

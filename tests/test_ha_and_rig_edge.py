@@ -316,3 +316,52 @@ def test_rig_edge_auto_cascade_three_paths(tmp_path, monkeypatch):
     assert a_deep.backend == f"rig-edge:{DEEP_STAGE_MODEL}"
     assert a_deep.score == pytest.approx(0.91 * 4, rel=1e-3)
 
+
+def test_direct_lan_http_timeout_trust_env_and_warm(monkeypatch):
+    from freefall.config import _is_direct_lan
+    from freefall.providers import _http
+    from freefall.providers.openai_compatible import OpenAICompatibleProvider
+    from freefall.types import Frame
+
+    assert _is_direct_lan("100.67.126.117")
+    assert _is_direct_lan("192.168.68.90")
+    assert _is_direct_lan("127.0.0.1")
+    assert not _is_direct_lan("openrouter.ai")
+    assert not _is_direct_lan("8.8.8.8")
+
+    assert _http.timeout_for("http://100.67.126.117:8112/v1") == _http.LAN_TIMEOUT
+    assert _http.timeout_for("http://127.0.0.1:11434/v1") == _http.LOCAL_TIMEOUT
+    assert _http.timeout_for("https://openrouter.ai/api/v1") == _http.DEFAULT_TIMEOUT
+
+    async def check_clients():
+        try:
+            wg = _http.client("http://100.67.126.117:8112/v1")
+            cloud = _http.client("https://openrouter.ai/api/v1")
+            return wg.trust_env, cloud.trust_env
+        finally:
+            await _http.aclose_all()
+
+    assert asyncio.run(check_clients()) == (False, True)
+
+    seen_urls: list[str] = []
+
+    class FakeWarmClient:
+        async def get(self, url, headers=None, timeout=None):
+            seen_urls.append(url)
+
+    monkeypatch.setattr("freefall.providers.openai_compatible.client", lambda base_url: FakeWarmClient())
+    lan_p = OpenAICompatibleProvider("m", None, "http://100.67.126.117:8112/v1", vendor="ollama")
+    cloud_p = OpenAICompatibleProvider("m", "k", "https://api.openai.com/v1", vendor="openai-compatible")
+    asyncio.run(lan_p.warm())
+    asyncio.run(cloud_p.warm())
+    assert seen_urls == ["http://100.67.126.117:8112/v1/models"]
+
+    # Frame.b64 caches encoded string and refreshes if jpeg bytes are replaced.
+    f = Frame(jpeg=b"abc", width=10, height=10, t=0.0)
+    b1 = f.b64()
+    b2 = f.b64()
+    assert b1 is b2 and b1 == "YWJj"
+    f.jpeg = b"xyz"
+    assert f.b64() == "eHl6"
+
+

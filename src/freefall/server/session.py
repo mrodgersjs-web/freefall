@@ -50,9 +50,9 @@ OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
-# Planners with a local process to start before the first request (Codex's
-# app-server). HTTP providers already reuse one pooled connection.
-WARM_VENDORS = {"chatgpt", "codex"}
+# Planners that benefit from early warm-up before the first turn: Codex's local
+# app-server, plus direct LAN/WireGuard HTTP providers (warm() is a no-op for cloud URLs).
+WARM_VENDORS = {"chatgpt", "codex", "ollama", "vllm", "openai-compatible"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000

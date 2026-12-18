@@ -8,11 +8,16 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from ..config import _is_loopback
+from ..config import _is_direct_lan, _is_loopback
 from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# Direct LAN / WireGuard peer servers: fast connect failover (3s) so HA lanes
+# switch quickly if a node drops, while keeping a generous local vision read budget.
+LAN_TIMEOUT = httpx.Timeout(connect=3.0, read=120.0, write=30.0, pool=10.0)
+# Keep warm WireGuard/LAN TCP sockets open across user pauses (httpx defaults to 5s).
+POOL_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
 # over a minute before its first token on a modest GPU or the CPU, most of it
 # reading a large screenshot (public #1225). Nothing is billed and nothing
@@ -22,12 +27,16 @@ LOCAL_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
 
 def timeout_for(url: str) -> httpx.Timeout:
-    """LOCAL_TIMEOUT for a loopback server, DEFAULT_TIMEOUT for anything else."""
+    """LOCAL_TIMEOUT for loopback, LAN_TIMEOUT for direct LAN/WireGuard IPs, DEFAULT_TIMEOUT otherwise."""
     try:
         host = httpx.URL(url).host
     except Exception:
         return DEFAULT_TIMEOUT
-    return LOCAL_TIMEOUT if host and _is_loopback(host) else DEFAULT_TIMEOUT
+    if host and _is_loopback(host):
+        return LOCAL_TIMEOUT
+    if host and _is_direct_lan(host):
+        return LAN_TIMEOUT
+    return DEFAULT_TIMEOUT
 
 
 USER_AGENT = "freefall/0.1"
@@ -50,11 +59,13 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
-        # Match doctor: a local model should not require NO_PROXY to be reachable.
+        # Match doctor: local and direct LAN/WireGuard models skip system proxy lookups
+        # and reuse keep-alive sockets across user turns.
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
+            limits=POOL_LIMITS,
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            trust_env=not _is_direct_lan(httpx.URL(base_url).host),
         )
         _clients[base_url] = (loop, c)
     else:
