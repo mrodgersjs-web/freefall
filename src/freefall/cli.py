@@ -1093,7 +1093,11 @@ async def _run_async(args, cfg: Config) -> int:
             monitor.stop()
         if voice_task:
             voice_task.cancel()
-        await aclose_all()
+        try:
+            await aclose_all()
+        finally:
+            tele.close()
+            tasks.close()
 
     if result.status == "unverified":
         out(
@@ -1118,8 +1122,6 @@ async def _run_async(args, cfg: Config) -> int:
         f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
     )
     print(f"log: {tele.path}")
-    tele.close()
-    tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
