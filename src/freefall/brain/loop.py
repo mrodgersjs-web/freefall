@@ -62,7 +62,7 @@ from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
 from .context_speed import SlidingContextCompressor, adapt_frame_and_table, estimate_text_tokens, vision_tokens_estimate
-from .prompt import build_context, system_prompt
+from .prompt import build_context, split_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -428,6 +428,11 @@ class Brain:
         self.jev_actions: list[dict] = []
         self._ctx_compressor = SlidingContextCompressor()
         self._speculative_warm_task: asyncio.Task | None = None
+        self._prev_turn_frame: Frame | None = None
+        self._kv_anchor_frame: Frame | None = None
+        self._kv_anchor_prefix: str = ""
+        self._kv_anchor_system: str = ""
+        self._prompt_has_elements: bool = False
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -1890,9 +1895,12 @@ class Brain:
                 turn=turn,
                 repeat_streak=self._repeat_streak,
                 escalated=self._escalated,
+                prev_frame=self._prev_turn_frame,
             )
             self.table = table
             frames = [*frames[:-1], frame]
+        # Track the raw pre-adapted frame for next turn's perceptual diff.
+        raw_frame_for_diff = self.ring.newest() or frame
         # Speculatively pre-open direct-LAN keep-alive socket for escalation provider
         # on early stall/refusal signals so escalation has zero TCP handshake lag.
         if (
@@ -1964,18 +1972,24 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
-        context = build_context(**parts)
+        prefix, tail = split_context(**parts)
+        context = f"{prefix}\n{tail}" if prefix and tail else (prefix or tail)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
+        has_extra_images = bool(self.extra_images)
         images = list(frames) + self.extra_images
         self.extra_images = []
+        # Latch elements instruction once seen in a task so the system prompt
+        # stays byte-identical across turns for KV prefix caching.
+        if table is not None:
+            self._prompt_has_elements = True
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
+            elements=bool(table) or self._prompt_has_elements,
             guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
@@ -1983,7 +1997,45 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
-        messages = [Message("system", prompt), Message("user", context)]
+        use_kv_anchor = bool(getattr(self.provider, "supports_kv_anchor", False)) and not has_extra_images
+        if (
+            use_kv_anchor
+            and self._kv_anchor_frame is not None
+            and self._kv_anchor_system == prompt
+            and self._kv_anchor_prefix == prefix
+            and self._repeat_streak == 0
+            and not self._escalated
+        ):
+            anchor_user = Message(
+                "user",
+                f"{prefix}\nInitial screen captured.",
+                prefix_len=len(prefix) + 1 if prefix else 0,
+                images=(self._kv_anchor_frame,),
+            )
+            if vision_stats.get("unchanged_visual"):
+                # Screen perceptually unchanged: omit duplicate image for ~96% KV cache hit.
+                messages = [
+                    Message("system", prompt),
+                    anchor_user,
+                    Message("assistant", "ok"),
+                    Message("user", f"Screen unchanged from anchor.\n{tail}"),
+                ]
+                images = []
+            else:
+                messages = [
+                    Message("system", prompt),
+                    anchor_user,
+                    Message("assistant", "ok"),
+                    Message("user", tail),
+                ]
+        else:
+            user_msg = Message("user", context, prefix_len=len(prefix) + 1 if (prefix and tail) else 0)
+            messages = [Message("system", prompt), user_msg]
+            if use_kv_anchor and frames:
+                self._kv_anchor_frame = frames[-1]
+                self._kv_anchor_prefix = prefix
+                self._kv_anchor_system = prompt
+        self._prev_turn_frame = raw_frame_for_diff
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -2089,6 +2141,7 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        first_line_dispatched = False
         guard = StreamGuard()
         try:
             async for raw_chunk in stream:
@@ -2117,6 +2170,11 @@ class Brain:
                     parsed = parser.feed(chunk)
                     handle(parsed, now, line_start)
                     line_start = now if parser.buffer.strip() else None
+                    # Yield immediately after line 1 is queued so SafetyGate and
+                    # dispatcher run concurrently while remaining SSE tokens stream.
+                    if not first_line_dispatched and n_cmds >= 1 and self._hold is None:
+                        first_line_dispatched = True
+                        await asyncio.sleep(0)
                 else:
                     parser.feed(chunk)
             else:
@@ -2173,8 +2231,11 @@ class Brain:
                     pass
         pt = getattr(self.provider, "timing", None)
         ttft = None
+        first_line_ms = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        if pt is not None and getattr(pt, "first_line_at", None) is not None:
+            first_line_ms = (pt.first_line_at - pt.request_start) * 1000
         self._log(
             "turn_done",
             turn=turn,
@@ -2182,8 +2243,12 @@ class Brain:
             text="".join(text_parts),
             prose=parser.prose[-5:],
             ttft_ms=ttft,
+            first_line_ms=first_line_ms,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cached_tokens=getattr(pt, "cached_tokens", None),
+            prefix_cache_ratio=getattr(pt, "prefix_cache_ratio", None),
+            changed_ratio=vision_stats.get("changed_ratio"),
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
@@ -2549,6 +2614,11 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._prev_turn_frame = None
+        self._kv_anchor_frame = None
+        self._kv_anchor_prefix = ""
+        self._kv_anchor_system = ""
+        self._prompt_has_elements = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:

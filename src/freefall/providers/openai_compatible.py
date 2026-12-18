@@ -24,16 +24,51 @@ OLLAMA_THINK_OFF = {
 }
 
 
+def _format_user_parts(text: str, images: Sequence[Frame], *, prefix_len: int = 0) -> str | list[dict]:
+    if not images:
+        return text
+    img_parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
+    if prefix_len > 0 and text:
+        # Place the immutable static prefix BEFORE the changing image and the
+        # per-turn dynamic tail AFTER it so KV prefix caches hit left-to-right.
+        prefix = text[:prefix_len].rstrip("\n")
+        tail = text[prefix_len:].lstrip("\n")
+        parts: list[dict] = []
+        if prefix:
+            parts.append({"type": "text", "text": prefix})
+        parts.extend(img_parts)
+        if tail:
+            parts.append({"type": "text", "text": tail})
+        return parts
+    parts = list(img_parts)
+    if text:
+        parts.append({"type": "text", "text": text})
+    return parts
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-    out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
+    out: list[dict] = []
+    for m in messages:
+        msg_images = getattr(m, "images", ()) or ()
+        msg_prefix_len = getattr(m, "prefix_len", 0) or 0
+        if msg_images and m.role == "user":
+            content: str | list[dict] = _format_user_parts(m.content, msg_images, prefix_len=msg_prefix_len)
+        else:
+            content = m.content
+        out.append({"role": m.role, "content": content})
     if images:
         if not out or out[-1]["role"] != "user":
-            out.append({"role": "user", "content": ""})
-        text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
-        if text:
-            parts.append({"type": "text", "text": text})
-        out[-1]["content"] = parts
+            out.append({"role": "user", "content": _format_user_parts("", images)})
+        else:
+            last_msg = messages[-1] if messages and messages[-1].role == "user" else None
+            prefix_len = (getattr(last_msg, "prefix_len", 0) or 0) if last_msg is not None else 0
+            existing = out[-1]["content"]
+            if isinstance(existing, list):
+                out[-1]["content"] = existing + [
+                    {"type": "image_url", "image_url": {"url": f.data_url()}} for f in images
+                ]
+            else:
+                out[-1]["content"] = _format_user_parts(existing, images, prefix_len=prefix_len)
     return {
         "model": model,
         "messages": out,
@@ -76,6 +111,14 @@ class OpenAICompatibleProvider:
         self.failovers = 0
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        try:
+            host = urlsplit(base_url).hostname if base_url else None
+        except ValueError:
+            host = None
+        self._is_lan = bool(host and _is_direct_lan(host))
+        # Direct LAN / WireGuard inference servers (Blackwell Basalt / vLLM)
+        # support prompt KV-prefix anchoring across turns.
+        self.supports_kv_anchor = self._is_lan and self.vendor in ("openai-compatible", "vllm", "ollama")
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -112,6 +155,10 @@ class OpenAICompatibleProvider:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
+            if self._is_lan and self.reasoning_effort.lower() == "none":
+                p["chat_template_kwargs"] = {"enable_thinking": False}
+        if self._is_lan:
+            p["cache_prompt"] = True
         return p
 
     async def stream(
@@ -149,13 +196,28 @@ class OpenAICompatibleProvider:
                         if text:
                             self.timing.mark_token()
                             yielded = True
-                            yield text
+                            # Flush newline-terminated command lines immediately so
+                            # line 1 parses & dispatches while later tokens stream.
+                            if "\n" in text:
+                                self.timing.mark_first_line()
+                                parts = text.splitlines(keepends=True)
+                                for part in parts:
+                                    if part:
+                                        yield part
+                            else:
+                                yield text
                         if choice.get("finish_reason") == "length":
                             self.timing.truncated = True
                     usage = ev.get("usage")
                     if usage:
                         self.timing.input_tokens = usage.get("prompt_tokens")
                         self.timing.output_tokens = usage.get("completion_tokens")
+                        details = usage.get("prompt_tokens_details") or {}
+                        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+                            self.timing.cached_tokens = int(details["cached_tokens"])
+                    timings = ev.get("timings")
+                    if isinstance(timings, dict) and self.timing.cached_tokens is None and timings.get("cache_n") is not None:
+                        self.timing.cached_tokens = int(timings["cache_n"])
                 self.last_used_url = url
                 self.timing.mark_done()
                 return
@@ -167,6 +229,27 @@ class OpenAICompatibleProvider:
                 self.failovers += 1
         if last_exc is not None:
             raise last_exc
+
+    async def stream_lines(
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        """Yield each complete non-empty line immediately as SSE chunks arrive."""
+        buf = ""
+        async for chunk in self.stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+            buf += chunk
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                stripped = line.strip()
+                if stripped:
+                    yield stripped
+        tail = buf.strip()
+        if tail:
+            yield tail
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

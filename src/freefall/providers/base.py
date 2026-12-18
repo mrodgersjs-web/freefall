@@ -178,9 +178,11 @@ class StreamTiming:
     request_start: float = field(default_factory=time.monotonic)
     headers_at: float | None = None  # response headers received (transport done)
     first_token_at: float | None = None  # first non-empty text delta
+    first_line_at: float | None = None  # first complete newline-terminated command line
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
@@ -193,8 +195,18 @@ class StreamTiming:
         if self.first_token_at is None:
             self.first_token_at = time.monotonic()
 
+    def mark_first_line(self) -> None:
+        if self.first_line_at is None:
+            self.first_line_at = time.monotonic()
+
     def mark_done(self) -> None:
         self.done_at = time.monotonic()
+
+    @property
+    def prefix_cache_ratio(self) -> float | None:
+        if self.cached_tokens is None or not self.input_tokens:
+            return None
+        return min(1.0, max(0.0, self.cached_tokens / float(self.input_tokens)))
 
 
 @runtime_checkable

@@ -16,6 +16,11 @@ class Message:
 
     role: Literal["system", "user", "assistant"]
     content: str
+    # Optional byte/char boundary separating an immutable KV-cache prefix
+    # (`content[:prefix_len]`) from per-turn dynamic state (`content[prefix_len:]`).
+    prefix_len: int = field(default=0, repr=False, compare=False)
+    # Optional message-bound images (e.g., an immutable keyframe anchor in multi-turn KV caching).
+    images: tuple["Frame", ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass
