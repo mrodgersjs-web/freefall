@@ -147,9 +147,43 @@ class LiveMetrics:
     decision_tokens: int = 0
     interrupts: int = 0
     prewarms: int = 0
+    barge_in_detections: int = 0
     barge_in_cancels: int = 0
+    pivot_cancels: int = 0
+    cancel_latencies_ms: list[float] = field(default_factory=list)
+    socket_continuities: int = 0
+    socket_teardowns: int = 0
+    confirm_micro_turns: int = 0
+    confirm_approved: int = 0
+    confirm_denied: int = 0
+    confirm_latencies_ms: list[float] = field(default_factory=list)
+    acoustic_vad_starts: int = 0
+    acoustic_voiced_frames: int = 0
+    turn_latencies_ms: list[float] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
+
+
+_PIVOT_RE = re.compile(r"\b(wait|actually|no|cancel|choose)\b", re.IGNORECASE)
+_YES_NO_SHORT_RE = re.compile(
+    r"^\s*(yes|yeah|yep|yup|sure|proceed|confirm|go ahead|do it|ok|okay|no|nope|nah|cancel|don't|do not|stop)\b[\s.!?,]*$",
+    re.IGNORECASE,
+)
+
+
+def is_pivot_command(text: str) -> str | None:
+    """Detect proactive mid-execution voice pivot keywords (`wait`, `actually`, `no`, `cancel`, `choose`)."""
+    m = _PIVOT_RE.search(text or "")
+    return m.group(1).lower() if m else None
+
+
+def _median_ms(samples: list[float]) -> float | None:
+    if not samples:
+        return None
+    s = sorted(samples)
+    mid = len(s) // 2
+    val = s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
+    return round(val, 2)
 
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
@@ -334,6 +368,11 @@ class LiveAgent:
         self._prewarm_task: asyncio.Task | None = None
         self._last_prewarm_t: float = -1e9
         self._in_user_turn: bool = False
+        self._pivot_epoch: int = 0
+        self._pivot_triggered_turn: bool = False
+        self._last_user_end_t: float | None = None
+        self._turn_responded: bool = True
+        self._pending_confirm: tuple[str, str] | None = None
         self.triggered_routines: list[str] = []
 
     # ---------------------------------------------------------------- lifecycle
@@ -416,6 +455,7 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
+                self.metrics.acoustic_voiced_frames += 1
             await self.backend.send_audio(pcm, 24000)
 
     def frame_gap(self) -> float:
@@ -502,9 +542,192 @@ class LiveAgent:
                     await self.s.live_stop(disconnected=True)
                 return
 
+    def _record_turn_latency(self) -> None:
+        if not self._turn_responded and self._last_user_end_t is not None:
+            dt_ms = max(0.0, (self.s.clock.now() - self._last_user_end_t) * 1000.0)
+            self.metrics.turn_latencies_ms.append(round(dt_ms, 2))
+            self._turn_responded = True
+
+    def active_confirmation(self) -> tuple[str, str] | None:
+        """Return `(confirm_id, summary)` if a confirmation micro-turn is awaiting Yes/No."""
+        session_confirm = getattr(self.s, "active_confirm", None)
+        if isinstance(session_confirm, tuple) and len(session_confirm) == 2 and session_confirm[0]:
+            return (str(session_confirm[0]), str(session_confirm[1]))
+        if self._pending_confirm is not None:
+            return self._pending_confirm
+        return None
+
+    async def handle_spoken_confirmation(
+        self,
+        utterance: str,
+        *,
+        confirm_id: str | None = None,
+        summary: str = "",
+    ) -> bool | None:
+        """Resolve an active `Are you sure? -> Yes/No` micro-turn via `gemini-decision-2` / `jev` predicate."""
+        active = self.active_confirmation()
+        cid = confirm_id or (active[0] if active else None)
+        desc = summary or (active[1] if active else "")
+        if not cid:
+            return None
+        from ..decide.base import Question
+
+        t0 = time.perf_counter()
+        self.metrics.confirm_micro_turns += 1
+        q = Question(
+            name="confirm_approved",
+            kind="predicate",
+            instructions=(
+                f"The user was asked 'Are you sure?' to confirm: {desc or 'the requested action'}. "
+                f"The user spoke: {utterance!r}. "
+                "Did the user explicitly approve (Yes) to proceed?"
+            ),
+        )
+        # Prefer `google-jev` / `gemini-decision-2` (`visual_decider`), else primary `decider` (`jev` / etc.).
+        backends = [b for b in (self.visual_decider, self.decider) if b is not None]
+        prob: float | None = None
+        for backend in backends:
+            try:
+                async with asyncio.timeout(3.0):
+                    ans = await backend.decide(
+                        [q],
+                        text=utterance,
+                        state={"confirm_micro_turn": True, "summary": desc},
+                    )
+                if ans and ans[0].probability is not None:
+                    prob = float(ans[0].probability)
+                    self.metrics.decisions += 1
+                    break
+            except Exception:
+                continue
+
+        approved: bool | None = None
+        if prob is not None:
+            if prob >= 0.70:
+                approved = True
+            elif prob <= 0.30:
+                approved = False
+        if approved is None:
+            return None
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.metrics.confirm_latencies_ms.append(elapsed_ms)
+        if approved:
+            self.metrics.confirm_approved += 1
+        else:
+            self.metrics.confirm_denied += 1
+        if self._pending_confirm is not None and self._pending_confirm[0] == cid:
+            self._pending_confirm = None
+        if getattr(self.s, "active_confirm", None) and self.s.active_confirm[0] == cid:
+            self.s.active_confirm = None
+        if hasattr(self.s, "resolve"):
+            self.s.resolve(cid, approved)
+        self.trace.append(
+            {
+                "t": round(self.s.clock.now(), 3),
+                "confirm_micro_turn": True,
+                "confirm_id": cid,
+                "approved": approved,
+                "ms": elapsed_ms,
+            }
+        )
+        await self.s.emit(
+            "live.confirm.resolved",
+            confirm_id=cid,
+            approved=approved,
+            via="voice_predicate",
+            ms=elapsed_ms,
+        )
+        return approved
+
+    async def cancel_pending_tools(
+        self,
+        *,
+        reason: str = "user_pivot",
+        timeout_s: float = 0.045,
+    ) -> dict[str, Any]:
+        """Non-teardown <50ms abort of queued/in-flight tool lines on user barge-in or pivot."""
+        t0 = time.perf_counter()
+        s = self.s
+        self._pivot_epoch += 1
+        self.metrics.barge_in_detections += 1
+
+        caller = asyncio.current_task()
+        cancelled_ids: list[str] = []
+        tasks_to_await: list[asyncio.Task] = []
+
+        for cid, task in list(self._tool_tasks.items()):
+            if task is not caller and not task.done():
+                self._barged.add(cid)
+                cancelled_ids.append(cid)
+                self.metrics.barge_in_cancels += 1
+                task.cancel()
+                tasks_to_await.append(task)
+
+        for task in list(self.tasks):
+            if task is not caller and not task.done() and task not in tasks_to_await:
+                task.cancel()
+                tasks_to_await.append(task)
+
+        if reason.startswith("pivot:") or reason == "user_pivot":
+            self.metrics.pivot_cancels += 1
+
+        if tasks_to_await:
+            try:
+                async with asyncio.timeout(max(0.005, min(timeout_s, 0.045))):
+                    await asyncio.gather(*tasks_to_await, return_exceptions=True)
+            except TimeoutError:
+                pass
+
+        # Notify backend WITHOUT tearing down or closing the live voice WebSocket.
+        backend_cancelled: list[str] = []
+        cancel_fn = getattr(self.backend, "cancel_pending_tools", None)
+        if callable(cancel_fn):
+            try:
+                async with asyncio.timeout(0.025):
+                    backend_cancelled = list(await cancel_fn(cancelled_ids or None, reason=reason))
+            except Exception:
+                backend_cancelled = []
+
+        # Verify socket continuity (never closed on barge-in/pivot).
+        ws_closed = bool(getattr(self.backend, "_closed", False))
+        if ws_closed:
+            self.metrics.socket_teardowns += 1
+        else:
+            self.metrics.socket_continuities += 1
+
+        # Drop any active agent voice output immediately.
+        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S or self.agent_text:
+            self.playing_until = NOT_PLAYING
+            self.agent_text = ""
+            self.metrics.interrupts += 1
+            await s.emit("live.activity", who="agent", active=False, interrupted=True)
+
+        cancel_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.metrics.cancel_latencies_ms.append(cancel_ms)
+        self.trace.append(
+            {
+                "t": round(s.clock.now(), 3),
+                "barge_in": True,
+                "reason": reason,
+                "cancelled": cancelled_ids or backend_cancelled,
+                "cancel_ms": cancel_ms,
+                "socket_preserved": not ws_closed,
+            }
+        )
+        return {
+            "ok": True,
+            "reason": reason,
+            "cancelled_ids": cancelled_ids,
+            "backend_cancelled": backend_cancelled,
+            "cancel_ms": cancel_ms,
+            "socket_preserved": not ws_closed,
+        }
+
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            self._record_turn_latency()
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -547,18 +770,52 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            confirm_active = self.active_confirmation()
             if self.duplex and not self._in_user_turn and ev.text.strip():
                 # Post-resumption transcript delta without a prior start event still counts as barge-in.
                 self._in_user_turn = True
+                self.user_text = ""
+                self._pivot_triggered_turn = False
                 self.heard_stop = False
-                await self._barge_in()
+                if confirm_active is None:
+                    await self._barge_in()
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+
+            # 1. Active spoken confirmation micro-turn ('Are you sure? -> Yes/No'): resolve via predicate
+            # without blocking on mouse clicks or tearing down the waiting tool prematurely.
+            if confirm_active is not None:
+                cid, summary = confirm_active
+                should_check = ev.final or bool(_YES_NO_SHORT_RE.match(self.user_text))
+                if should_check and self.user_text.strip():
+                    resolved_confirm = await self.handle_spoken_confirmation(
+                        self.user_text, confirm_id=cid, summary=summary
+                    )
+                    if resolved_confirm is not None:
+                        self.user_text = ""
+                        if ev.final:
+                            self._in_user_turn = False
+                        return
+
+            # 2. Proactive course-correction pivot ('wait', 'actually', 'no', 'cancel', 'choose')
+            # cancels queued/in-flight tool lines within <50ms without tearing down the live voice socket.
+            pivot_kw = is_pivot_command(self.user_text) if confirm_active is None else None
+            if pivot_kw and not self._pivot_triggered_turn:
+                has_inflight = any(not t.done() for t in self._tool_tasks.values()) or bool(
+                    getattr(self.backend, "_pending_tool_calls", None)
+                )
+                if has_inflight or self.playing_until > NOT_PLAYING or self.agent_text:
+                    self._pivot_triggered_turn = True
+                    await self.cancel_pending_tools(reason=f"pivot:{pivot_kw}")
+
             if not ev.final and ev.text.strip() and not self.heard_stop:
                 self._schedule_prewarm()
             if ev.final:
                 self._in_user_turn = False
+                self._pivot_triggered_turn = False
+                self._last_user_end_t = s.clock.now()
+                self._turn_responded = False
                 if self.duplex and is_stop(ev.text):
                     await self._spoken_stop()
                 elif not self.heard_stop and not is_stop(ev.text):
@@ -566,10 +823,12 @@ class LiveAgent:
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
+            self._record_turn_latency()
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
+                self._record_turn_latency()
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
@@ -578,10 +837,16 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             self._in_user_turn = bool(ev.active)
             if ev.active:
+                self.metrics.acoustic_vad_starts += 1
                 self.user_text = ""
+                self._pivot_triggered_turn = False
                 if self.duplex:
                     self.heard_stop = False
-                    await self._barge_in()
+                    if self.active_confirmation() is None:
+                        await self._barge_in()
+            else:
+                self._last_user_end_t = s.clock.now()
+                self._turn_responded = False
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -641,22 +906,9 @@ class LiveAgent:
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
-        `interrupted` and cancels nothing itself: tool calls still running
-        stop before their next line and answer that the user talked over
-        them, and while the agent's voice is still playing the client is
-        told to drop it (`interrupted`), as the server does on other models."""
-        s = self.s
-        for cid, task in list(self._tool_tasks.items()):
-            if not task.done():
-                self._barged.add(cid)
-                self.metrics.barge_in_cancels += 1
-                task.cancel()
-        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
-            self.playing_until = NOT_PLAYING
-            self.agent_text = ""
-            self.metrics.interrupts += 1
-            self.trace.append({"t": round(s.clock.now(), 3), "barge_in": True})
-            await s.emit("live.activity", who="agent", active=False, interrupted=True)
+        `interrupted` and cancels nothing itself: abort queued/in-flight tools
+        without tearing down the socket and drop playback."""
+        await self.cancel_pending_tools(reason="barge_in")
 
     async def _spoken_stop(self) -> None:
         """The user's whole utterance was a stop word ("stop", "arrête"...):
@@ -924,7 +1176,10 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                pivot_epoch = getattr(self, "_pivot_epoch", 0)
                 for line in batch:
+                    if getattr(self, "_pivot_epoch", 0) != pivot_epoch:
+                        return {"ok": False, "done": done, "error": BARGED_IN}
                     self._resolved_direct_action = None
                     self._resolved_next_dom = getattr(self, "_last_dom_handle", None)
                     self._resolved_click_target = None
@@ -1115,5 +1370,18 @@ class LiveAgent:
             "resolver": dict(self.resolver.stats),
             "decisions": m.decisions,
             "interrupts": m.interrupts,
+            "barge_in_detections": m.barge_in_detections,
+            "barge_in_cancels": m.barge_in_cancels,
+            "pivot_cancels": m.pivot_cancels,
+            "cancel_latency_p50_ms": _median_ms(m.cancel_latencies_ms),
+            "socket_continuities": m.socket_continuities,
+            "socket_teardowns": m.socket_teardowns,
+            "confirm_micro_turns": m.confirm_micro_turns,
+            "confirm_approved": m.confirm_approved,
+            "confirm_denied": m.confirm_denied,
+            "confirm_latency_p50_ms": _median_ms(m.confirm_latencies_ms),
+            "acoustic_vad_starts": m.acoustic_vad_starts,
+            "acoustic_voiced_frames": m.acoustic_voiced_frames,
+            "turn_latency_p50_ms": _median_ms(m.turn_latencies_ms),
             "errors": m.errors[-5:],
         }

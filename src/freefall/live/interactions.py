@@ -162,6 +162,9 @@ class GeminiInteractionsBackend:
         self.dropped_text = 0
         self.last_send_at: float | None = None
         self._pending: list[dict] = []
+        self._pending_tool_calls: dict[str, str] = {}
+        self.pending_tool_cancels = 0
+        self.socket_preserved_cancels = 0
         self._usage_seen = Usage()
         self._said: dict[str, str] = {}  # user text so far, per transcript
 
@@ -322,10 +325,65 @@ class GeminiInteractionsBackend:
         await self._send({"event_type": "input", "content": [{"type": "text", "text": text}]})
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        if call_id:
+            self._pending_tool_calls.pop(call_id, None)
         ev: dict[str, Any] = {"event_type": "function_result", "call_id": call_id, "name": name, "result": result}
         if result.get("ok") is False:
             ev["is_error"] = True
         await self._send(ev)
+
+    async def cancel_pending_tools(
+        self,
+        call_ids: Sequence[str] | None = None,
+        *,
+        reason: str = "user_pivot",
+    ) -> list[str]:
+        """Abort queued/in-flight tool calls on the existing live WebSocket without tearing it down."""
+        wanted = {str(c) for c in call_ids if c} if call_ids is not None else None
+        cancelled: list[str] = []
+        # 1. Strip any buffered unyielded tool_call events from self._pending.
+        if self._pending:
+            kept: list[dict] = []
+            for raw_ev in self._pending:
+                kind = raw_ev.get("event_type", "")
+                cid = ""
+                if kind == "function_call":
+                    cid = str(raw_ev.get("call_id") or raw_ev.get("id") or "")
+                elif kind == "step.start" and (raw_ev.get("step") or {}).get("type") == "function_call":
+                    cid = str((raw_ev.get("step") or {}).get("id") or "")
+                if cid and (wanted is None or cid in wanted):
+                    if cid not in cancelled:
+                        cancelled.append(cid)
+                    self._pending_tool_calls.pop(cid, None)
+                    continue
+                kept.append(raw_ev)
+            self._pending = kept
+
+        # 2. Send fast cancellation function_result replies over the SAME live socket.
+        targets = (
+            [(cid, self._pending_tool_calls.pop(cid, "tool")) for cid in list(wanted) if cid in self._pending_tool_calls]
+            if wanted is not None
+            else list(self._pending_tool_calls.items())
+        )
+        if wanted is None:
+            self._pending_tool_calls.clear()
+        for cid, name in targets:
+            if cid not in cancelled:
+                cancelled.append(cid)
+            if self._ws is not None and not self._closed:
+                await self._send(
+                    {
+                        "event_type": "function_result",
+                        "call_id": cid,
+                        "name": name,
+                        "is_error": True,
+                        "result": {"ok": False, "cancelled": True, "reason": reason},
+                    }
+                )
+        self.pending_tool_cancels += len(cancelled)
+        if self._ws is not None and not self._closed:
+            self.socket_preserved_cancels += 1
+        return cancelled
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         sources: dict[str, str] = {}
@@ -379,22 +437,30 @@ class GeminiInteractionsBackend:
                     args = json.loads(args)
                 except ValueError:
                     args = {"_raw": args}
+            cid = str(ev.get("call_id") or ev.get("id") or "")
+            name = ev.get("name", "")
+            if cid:
+                self._pending_tool_calls[cid] = name
             return [
                 LiveEvent(
                     "tool_call",
-                    call_id=str(ev.get("call_id") or ev.get("id") or ""),
-                    name=ev.get("name", ""),
+                    call_id=cid,
+                    name=name,
                     args=args or {},
                 )
             ]
         if kind == "step.start":
             step = ev.get("step") or {}
             if step.get("type") == "function_call":
+                cid = str(step.get("id", ""))
+                name = step.get("name", "")
+                if cid:
+                    self._pending_tool_calls[cid] = name
                 return [
                     LiveEvent(
                         "tool_call",
-                        call_id=str(step.get("id", "")),
-                        name=step.get("name", ""),
+                        call_id=cid,
+                        name=name,
                         args=step.get("arguments") or {},
                     )
                 ]
@@ -428,6 +494,8 @@ class GeminiInteractionsBackend:
         if kind in ("function_call_cancellation", "tool_call_cancellation"):
             raw_ids = ev.get("ids") or ev.get("call_ids") or ([ev["call_id"]] if ev.get("call_id") else [])
             ids = [str(i) for i in raw_ids if i]
+            for cid in ids:
+                self._pending_tool_calls.pop(cid, None)
             return [LiveEvent("tool_cancel", args={"ids": ids})] if ids else []
         if kind == "output.interrupted":  # gemini-live-1 only
             return [LiveEvent("interrupted")]

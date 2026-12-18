@@ -83,6 +83,9 @@ class GeminiLiveBackend:
         )
         self.session: GeminiLiveSession | None = None
         self.frames_sent = 0
+        self._pending_tool_calls: dict[str, str] = {}
+        self.pending_tool_cancels = 0
+        self.socket_preserved_cancels = 0
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self.session = GeminiLiveSession(
@@ -120,7 +123,35 @@ class GeminiLiveBackend:
         await self.session.send_text(text)
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        if call_id:
+            self._pending_tool_calls.pop(call_id, None)
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])
+
+    async def cancel_pending_tools(
+        self,
+        call_ids: Sequence[str] | None = None,
+        *,
+        reason: str = "user_pivot",
+    ) -> list[str]:
+        """Cancel pending tool calls over the existing Gemini Live socket without closing it."""
+        wanted = {str(c) for c in call_ids if c} if call_ids is not None else None
+        if wanted is None:
+            targets = list(self._pending_tool_calls.items())
+            self._pending_tool_calls.clear()
+        else:
+            targets = [(cid, self._pending_tool_calls.pop(cid, "tool")) for cid in list(wanted) if cid in self._pending_tool_calls]
+        cancelled = [cid for cid, _ in targets]
+        if targets and self.session is not None:
+            await self.session.send_tool_response(
+                [
+                    {"id": cid, "name": name, "response": {"ok": False, "cancelled": True, "reason": reason}}
+                    for cid, name in targets
+                ]
+            )
+        self.pending_tool_cancels += len(cancelled)
+        if self.session is not None:
+            self.socket_preserved_cancels += 1
+        return cancelled
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
@@ -138,12 +169,18 @@ class GeminiLiveBackend:
             call = msg.get("toolCall")
             if isinstance(call, dict):
                 for fc in call.get("functionCalls") or []:
+                    cid = str(fc.get("id", ""))
+                    name = fc.get("name", "")
+                    if cid:
+                        self._pending_tool_calls[cid] = name
                     yield LiveEvent(
-                        "tool_call", call_id=str(fc.get("id", "")), name=fc.get("name", ""), args=fc.get("args") or {}
+                        "tool_call", call_id=cid, name=name, args=fc.get("args") or {}
                     )
             cancel = msg.get("toolCallCancellation") or msg.get("tool_call_cancellation")
             if isinstance(cancel, dict):
                 ids = [str(i) for i in (cancel.get("ids") or [])]
+                for cid in ids:
+                    self._pending_tool_calls.pop(cid, None)
                 if ids:
                     yield LiveEvent("tool_cancel", args={"ids": ids})
             va = msg.get("voiceActivity")
