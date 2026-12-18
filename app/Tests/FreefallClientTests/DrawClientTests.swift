@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -172,6 +173,43 @@ import Testing
         store.settleMoves(at: t + 2)
         #expect(events.count == 2)  // once, not again
         #expect(store.items.first { $0.id == named.id }?.place.rect.minX == 50)
+    }
+
+    /// The drawing layer re-renders on every `now` change. A settled drawing
+    /// looks the same frame after frame, so the 60 Hz tick must not publish
+    /// one: an answer card left on screen cost 40-100 % of a core (#1855).
+    @Test func settledDrawingsAreNotRedrawnEveryFrame() throws {
+        let store = DrawingStore()
+        let answer = DrawItem(spec: DrawSpec(shape: .answer, text: "TextEdit is in front."), place: DrawPlacement(rect: .zero), start: 0)
+        let box = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 10, y: 10, width: 50, height: 20)),
+                           start: 0, life: 5)
+        try store.add(answer)
+        try store.add(box)
+        var changes = 0
+        let sub = store.objectWillChange.sink { changes += 1 }
+        defer { sub.cancel() }
+        let frame = 1.0 / 60
+        var t = 0.0
+        // Drawing on and fading in: every frame shows something new.
+        while t + frame < box.drawTime { t += frame; store.tick(t) }
+        #expect(changes >= 20)
+        // Settled: one more frame shows the finished look, then nothing for seconds.
+        for _ in 0..<60 { t += frame; store.tick(t) }
+        let settled = changes
+        #expect(store.now >= box.drawTime)
+        for _ in 0..<120 { t += frame; store.tick(t) }
+        #expect(changes == settled)
+        // The box fades out: frames again, until it is gone.
+        while t < box.until + DrawItem.fadeOut + 0.1 { t += frame; store.tick(t) }
+        #expect(changes > settled + 20)
+        #expect(store.items.map(\.id) == [answer.id])
+        // Only the answer is left, and it stays: quiet again.
+        let quiet = changes
+        for _ in 0..<120 { t += frame; store.tick(t) }
+        #expect(changes <= quiet + 1)
+        // A forced frame (the pointer moved to another display) still goes out.
+        store.tick(t + frame, force: true)
+        #expect(store.now == t + frame)
     }
 
     @Test func capabilitiesSayWhatTheClientDraws() {

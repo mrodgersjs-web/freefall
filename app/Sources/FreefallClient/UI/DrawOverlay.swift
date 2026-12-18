@@ -119,18 +119,32 @@ public final class DrawingStore: ObservableObject {
         if items.contains(where: { $0.name == nil }) { onEvent?(DrawEvent(kind: .moved, byUser: false)) }
     }
 
-    /// One frame: advance the clock, drop faded drawings.
-    func tick(_ t: Double) {
+    /// One frame: advance the clock, drop faded drawings. The clock is
+    /// published (and the layer re-rendered) only while a drawing changes
+    /// with time, plus the frame that shows where it settled: an answer card
+    /// left on screen does not re-lay itself out 60 times a second (#1855).
+    /// `force` publishes anyway (the pointer moved to another display, which
+    /// moves an answer card with no target).
+    func tick(_ t: Double, force: Bool = false) {
         settleMoves(at: t)
         guard !board.items.isEmpty else { return }
-        let before = board.items.count
-        board.expire(at: t)
-        if board.items.count != before {
+        // Writing `board` publishes a change even when nothing expired: only
+        // when a drawing is gone.
+        if board.items.contains(where: { $0.gone(at: t) }) {
+            board.expire(at: t)
             let ids = Set(board.items.map(\.id))
             for k in Array(elements.keys) where !ids.contains(k) { elements[k] = nil }
             for k in Array(cardFrames.keys) where !ids.contains(k) { cardFrames[k] = nil }
         }
-        now = t
+        if force || Self.animating(board.items, at: t) || Self.animating(board.items, at: now) { now = t }
+    }
+
+    /// Whether a drawing looks different at `t` than a moment later: drawing
+    /// on or fading in (until `start + max(fadeIn, drawTime)`; a pen's start
+    /// may still be ahead), or fading out (from `until`). Opacity and
+    /// progress are the only things that change with time (DrawLayer.swift).
+    static func animating(_ items: [DrawItem], at t: Double) -> Bool {
+        items.contains { t < $0.start + max(DrawItem.fadeIn, $0.drawTime) || t >= $0.until }
     }
 }
 
@@ -302,9 +316,15 @@ public final class DrawOverlayController {
         OverlayGeometry.display(for: p, in: displays).map(OverlayGeometry.frame(of:))
     }
 
+    /// The display the pointer was on at the last frame: an answer card with
+    /// no target goes to the pointer's display.
+    var pointerDisplay: CGRect?
+
     /// One frame (main thread, 60 Hz).
     func step(pointer: CGPoint, now t: Double) {
-        store.tick(t)
+        let display = bounds(for: pointer)
+        store.tick(t, force: display != pointerDisplay)
+        pointerDisplay = display
         let items = store.items
         let hit = items.isEmpty ? nil : DrawHitTest.hit(pointer, items: items, cards: store.cardFrames, hover: store.hover,
                                                         time: t, bounds: bounds(for:))
@@ -444,7 +464,7 @@ public final class DrawOverlayController {
     }
 }
 
-/// The panel's root: re-renders on every store change (60 Hz while drawings animate).
+/// The panel's root: re-renders on every store change (60 Hz only while drawings animate).
 struct DrawLayerView: View {
     @ObservedObject var store: DrawingStore
     let bounds: CGRect
