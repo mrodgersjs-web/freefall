@@ -272,9 +272,10 @@ AX_POLL_S = 0.25
 
 
 class Resolver:
-    """5-tier sub-100ms screen & browser resolver:
+    """6-tier sub-100ms screen & browser resolver:
     0. Parallel CDP DOM (`jev_snapshot.js`) + AX fuzzy match (zero model cost, ~3-10ms);
     1. JEV / Gemini Decision-2 single-pass indexed choice over up to 80 unified DOM + AX items;
+    1.5. Local Apple Vision OCR text-box grounding (~6-25ms, zero LLM/network cost, JEV multi-match fusion);
     1.8. Set-of-Mark (SoM) visual tagging hybrid grounder for canvas/WebGL/image/non-DOM targets;
     2. Pixel/ROI vision grounder on the newest frame (Blackwell / rig-vision / Gemini Computer Use)."""
 
@@ -291,6 +292,7 @@ class Resolver:
         browser=None,
         selector_memory=None,
         scope_fn: Callable[[], str] | None = None,
+        ocr_grounder=None,
         som_grounder=None,
     ):
         self.ax_query = ax_query
@@ -303,6 +305,7 @@ class Resolver:
         self.browser = browser  # optional JevBrowserBridge for instant CDP DOM indexing
         self.selector_memory = selector_memory  # optional JevSelectorMemory Tier-0 LRU cache
         self.scope_fn = scope_fn
+        self.ocr_grounder = ocr_grounder  # optional Tier 1.5 local Apple Vision OCR grounder
         self.som_grounder = som_grounder  # optional Tier 1.8 Set-of-Mark visual hybrid grounder
         self._last_prewarm_t: float = -1e9
         self._prewarmed_ax: list[dict] | None = None
@@ -315,6 +318,8 @@ class Resolver:
             "ax": 0,
             "jev_dom_choice": 0,
             "ax_choice": 0,
+            "ocr": 0,
+            "ocr_jev": 0,
             "som": 0,
             "grounder": 0,
             "miss": 0,
@@ -614,8 +619,31 @@ class Resolver:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
 
-        # Tier 1.8: Set-of-Mark visual tagging hybrid grounder (canvas/WebGL/image/non-DOM UI)
+        # Tier 1.5: Local Apple Vision OCR text-box grounding (~6-25ms, zero LLM/network cost)
         frame = self.frame()
+        if self.ocr_grounder is not None and frame is not None:
+            try:
+                async with asyncio.timeout(2.5):
+                    ocr = await self.ocr_grounder.locate(target, frame, chooser=self.chooser)
+            except Exception:
+                ocr = None
+            if ocr is not None:
+                if ocr.via == "ocr+jev":
+                    self.stats["ocr_jev"] += 1
+                else:
+                    self.stats["ocr"] += 1
+                return Found(
+                    ocr.x,
+                    ocr.y,
+                    ocr.box.text,
+                    ocr.via,
+                    (time.perf_counter() - t0) * 1000,
+                    ocr.score,
+                    "ocr_text",
+                    candidate=ocr.box.as_candidate(),
+                )
+
+        # Tier 1.8: Set-of-Mark visual tagging hybrid grounder (canvas/WebGL/image/non-DOM UI)
         if self.som_grounder is not None and frame is not None:
             try:
                 async with asyncio.timeout(8):

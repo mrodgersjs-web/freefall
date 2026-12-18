@@ -1521,10 +1521,12 @@ class Session:
                 from pathlib import Path
 
                 from ..live.jev_memory import JevSelectorMemory
+                from ..live.ocr_grounder import LocalOcrGrounder, vision_ocr_available
                 from ..live.som_grounder import SomGrounder
                 from ..routines import RoutineStore
 
                 sel_mem = JevSelectorMemory(path=Path(cfg.data_dir).expanduser() / "jev_selectors.json")
+                ocr_grounder = LocalOcrGrounder(chooser=decider) if vision_ocr_available() else None
                 som_decider = visual_decider if visual_decider is not None else decider
                 som_grounder = (
                     SomGrounder(decider=som_decider, picker_order=("gemini-decision-2",))
@@ -1541,6 +1543,7 @@ class Session:
                     browser=browser,
                     selector_memory=sel_mem,
                     scope_fn=lambda: self.target_app or str(self.client_state.get("frontmost_app") or ""),
+                    ocr_grounder=ocr_grounder,
                     som_grounder=som_grounder,
                 )
                 agent = LiveAgent(
