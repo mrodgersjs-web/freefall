@@ -591,6 +591,17 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        # brain.log (stderr): an action tool's result, or any tool's refusal —
+        # Live otherwise writes nothing there (public #1359).
+        from ..server.session import log
+
+        err = result.get("error")
+        if err is not None:
+            log(f"live tool {ev.name}: refused ({str(err)[:160]})")
+        elif ev.name in ("act", "draw", "task"):
+            d = result.get("done")
+            summary = "; ".join(str(s) for s in d)[:160] if isinstance(d, list) else "ok"
+            log(f"live tool {ev.name}: {summary}")
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:

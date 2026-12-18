@@ -1505,6 +1505,7 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
+        log(f"live on: {redact(backend.name)}")
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
@@ -1522,6 +1523,7 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
+                log(f"live off: {redact(agent.backend.name)}")
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 

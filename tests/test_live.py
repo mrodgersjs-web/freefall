@@ -1407,3 +1407,19 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_live_state_and_tool_calls_reach_the_brain_log(capsys):
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        a = s.live
+        await a._tool(LiveEvent("tool_call", name="act", args={"lines": ['note "x"']}, call_id="1"))
+        await a._tool(LiveEvent("tool_call", name="act", args={"lines": ["click @t9"]}, call_id="2"))
+        await s.live_stop()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    assert "live on:" in err and "live off:" in err
+    assert "live tool act:" in err
+    assert "live tool act: refused" in err
