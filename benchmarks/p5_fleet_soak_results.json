@@ -1,0 +1,33 @@
+{
+  "ts": "2026-12-18T03:27:42.442039+00:00",
+  "phase": "P5_BENCH_SOAK",
+  "type": "p5_10task_full_fleet_soak",
+  "soak_10_success": "10/10",
+  "e2e_wall_p50_ms": 823.3,
+  "e2e_wall_p95_ms": 881.6,
+  "ttft_p50_ms": 702.5,
+  "transport_p50_ms": 114.9,
+  "tok_s_p50": 222.6,
+  "speedup_vs_original_4192ms": 5.09,
+  "decider_accuracy": "13/13",
+  "decider_fn": 0,
+  "decider_fp": 0,
+  "decider_median_ms": 39.7,
+  "ha_failover_ms": 413.5,
+  "ha_failovers": 1,
+  "ha_used_url": "http://100.67.126.117:8112/v1",
+  "ha_reply": "click 499 483",
+  "escalation_vision_ms": 1387.6,
+  "escalation_vision_reply": "click 512 312 for the green box",
+  "tts_kokoro_ms": 143.7,
+  "tts_kokoro_ok": true,
+  "stt_whisper_ms": 544.1,
+  "stt_whisper_ok": true,
+  "ws_tcp_ms": 2.525,
+  "control_socket_count": 1,
+  "stale_active_tasks": 0,
+  "capture_seq_span": [
+    460,
+    496
+  ]
+}
