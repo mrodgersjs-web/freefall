@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -58,5 +59,41 @@ import FreefallCore
         session.close()
         session.captureStartFailed(current, error: failure, permitted: true)
         #expect(session.capturing && errors.isEmpty)
+    }
+
+    @Test func hungQuietSnapshotRecoversAfterTimeoutAndAvoidsFreeze() {
+        var opts = CaptureOptions()
+        opts.heartbeat = 0.05
+        let cap = ScreenCapturer(options: opts, clock: SessionClock()) { _ in }
+        var snapshotCalls = 0
+        var droppedFirst: ((CVPixelBuffer?) -> Void)?
+        cap.snapshot = { _, done in
+            snapshotCalls += 1
+            if snapshotCalls == 1 {
+                // Simulate ScreenCaptureKit dropping a callback mid-task (#1995).
+                droppedFirst = done
+            } else {
+                done(nil)
+            }
+        }
+        cap.lastCallback = -10
+        cap.lastSent = -10
+        cap.quietTick()
+        #expect(snapshotCalls == 1 && cap.snapshotPending && cap.snapshotTimeouts == 0)
+        // Simulate elapsed time past snapshotTimeout without callback ever firing.
+        cap.snapshotStartedAt = cap.clock.now() - (cap.snapshotTimeout + 1.0)
+        cap.quietTick()
+        #expect(snapshotCalls == 2 && cap.snapshotTimeouts == 1)
+        // Late callback from dropped snapshot 1 must not clobber newer state.
+        droppedFirst?(nil)
+    }
+
+    @Test func brainConnectionHasKeepalivePingAndCleanClose() {
+        let conn = BrainConnection(url: URL(string: "ws://127.0.0.1:8765/v1/session")!)
+        #expect(conn.pingInterval == 20)
+        conn.startPing()
+        #expect(conn.pingTimer != nil)
+        conn.close()
+        #expect(conn.pingTimer == nil && !conn.isOpen)
     }
 }

@@ -10,6 +10,8 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
+    var pingTimer: DispatchSourceTimer?
+    public var pingInterval: TimeInterval = 20
     lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
     public private(set) var isOpen = false
     public private(set) var sentFrames = 0
@@ -26,8 +28,29 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func close() {
+        stopPing()
         task?.cancel(with: .normalClosure, reason: nil)
         isOpen = false
+    }
+
+    func startPing() {
+        stopPing()
+        guard pingInterval > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + pingInterval, repeating: pingInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isOpen, let t = self.task else { return }
+            t.sendPing { [weak self] err in
+                if let err { self?.closed("ping failed: \(err.localizedDescription)") }
+            }
+        }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    func stopPing() {
+        pingTimer?.cancel()
+        pingTimer = nil
     }
 
     /// Tests read outgoing events here (no socket needed).
@@ -67,6 +90,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     func closed(_ why: String) {
+        stopPing()
         guard isOpen || task != nil else { return }
         isOpen = false
         task = nil
@@ -75,6 +99,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         isOpen = true
+        startPing()
         DispatchQueue.main.async { self.onOpen?() }
     }
 

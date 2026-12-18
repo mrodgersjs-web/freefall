@@ -536,6 +536,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// When the stream last called back (session clock).
     var lastCallback: Double = -1
     var snapshotPending = false
+    var snapshotStartedAt: Double?
+    var snapshotID: UInt64 = 0
+    /// How many quiet-stream snapshots stalled past `snapshotTimeout` and were recovered (#1995).
+    public private(set) var snapshotTimeouts = 0
+    /// Max seconds a single quiet-stream snapshot may stay pending before watchdog resets it.
+    var snapshotTimeout: Double { max(5.0, options.heartbeat * 3) }
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
@@ -554,15 +560,27 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// frame: same geometry check, Private-mode binding and password mask.
     /// New pixels, never an old frame with a new time. Runs on the capture queue.
     func quietTick() {
-        guard !stopped, !snapshotPending, !regionPending else { return }
+        guard !stopped, !regionPending else { return }
         let asked = clock.now()
+        if snapshotPending {
+            guard let started = snapshotStartedAt, asked - started >= snapshotTimeout else { return }
+            // Recover from a ScreenCaptureKit snapshot whose completion never fired (#1995).
+            snapshotPending = false
+            snapshotStartedAt = nil
+            snapshotTimeouts += 1
+        }
         guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
         snapshotPending = true
+        snapshotStartedAt = asked
+        snapshotID &+= 1
+        let id = snapshotID
         let generation = filterGeneration
         snapshot(configuration(for: display)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
+                guard self.snapshotID == id else { return }
                 self.snapshotPending = false
+                self.snapshotStartedAt = nil
                 // A stream callback since speaks for the screen itself; a
                 // filter change since (display move) makes the picture stale.
                 guard let pb, !self.stopped, self.lastCallback < asked, self.filterGeneration == generation else { return }
