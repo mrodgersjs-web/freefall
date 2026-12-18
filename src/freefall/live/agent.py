@@ -165,6 +165,11 @@ class LiveMetrics:
     acoustic_vad_starts: int = 0
     acoustic_voiced_frames: int = 0
     turn_latencies_ms: list[float] = field(default_factory=list)
+    audio_flushes: int = 0
+    last_audio_flush_ms: float = 0.0
+    echo_suppressed_chunks: int = 0
+    voice_fallback_transitions: int = 0
+    voice_fallback_utterances_recovered: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
 
@@ -315,6 +320,8 @@ class LiveAgent:
         prewarm_interval_s: float = 0.35,
         routine_store: RoutineStore | None = None,
         background_workers=None,
+        jitter_buffer=None,
+        local_voice_fallback=None,
     ):
         self.s = session
         self.backend = backend
@@ -324,6 +331,13 @@ class LiveAgent:
         self.prewarm_interval_s = max(0.0, float(prewarm_interval_s))
         self.routine_store = routine_store
         self.background_workers = background_workers
+        from ..audio.jitter import StreamingJitterBuffer
+
+        self.jitter = jitter_buffer if jitter_buffer is not None else StreamingJitterBuffer()
+        self.local_voice_fallback = local_voice_fallback
+        self._user_vad_active: bool = False
+        self._fallback_active: bool = False
+        self._audio_flush_seq: int = 0
         self.worker_notices: list[str] = []
         self.crop_below = crop_below
         self.keepalive_s = keepalive_s
@@ -448,7 +462,9 @@ class LiveAgent:
         return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
-        """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        """Client mic PCM16 24 kHz. Retains pre-roll utterance bytes and never blocks receive."""
+        if pcm:
+            self.jitter.push_user_pcm(pcm)
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -546,9 +562,91 @@ class LiveAgent:
             except Exception as exc:
                 self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
             if ev.kind == "closed":
+                if not self.closed and self.local_voice_fallback is not None:
+                    await self.trigger_local_voice_fallback(reason="cloud_socket_closed")
+                    return
                 if self.s.live is self:
                     await self.s.live_stop(disconnected=True)
                 return
+
+    async def emit_audio_flush(self, *, reason: str = "barge_in") -> dict[str, Any]:
+        """Flush queued 24kHz playback output in <20ms and emit deterministic `audio_flush` event."""
+        info = self.jitter.flush(reason=reason)
+        self._audio_flush_seq += 1
+        self.playing_until = NOT_PLAYING
+        self.agent_text = ""
+        self.metrics.audio_flushes += 1
+        self.metrics.last_audio_flush_ms = float(info["flush_ms"])
+        await self.s.emit(
+            "audio_flush",
+            seq=self._audio_flush_seq,
+            generation=info["generation"],
+            reason=reason,
+            flush_ms=info["flush_ms"],
+            dropped_ms=info["dropped_ms"],
+            preroll_retained_bytes=info["preroll_retained_bytes"],
+        )
+        return info
+
+    async def trigger_local_voice_fallback(self, *, reason: str = "cloud_voice_dropped") -> dict[str, Any]:
+        """Auto-fallback from cloud voice (`gemini-live-duplex-1`) to local Whisper (:18092) + Kokoro (:18093)."""
+        from ..audio.jitter import LocalVoiceFallback
+
+        t0 = time.perf_counter()
+        fb = self.local_voice_fallback or LocalVoiceFallback()
+        self.local_voice_fallback = fb
+        buffered_pcm = self.jitter.snapshot_preroll(clear=True)
+        self._fallback_active = True
+        fb.active = True
+        fb.transitions += 1
+        self.metrics.voice_fallback_transitions += 1
+
+        recovered_text = ""
+        if buffered_pcm:
+            try:
+                recovered_text = await fb.transcribe(buffered_pcm)
+            except Exception as exc:
+                self.metrics.errors.append(f"fallback_asr: {type(exc).__name__}: {exc}"[:200])
+
+        transition_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        fb.last_transition_ms = transition_ms
+        await self.s.emit(
+            "live.voice.fallback",
+            from_backend=self.backend.name,
+            asr="whisper:18092",
+            tts="kokoro:18093",
+            reason=reason,
+            buffered_bytes=len(buffered_pcm),
+            recovered_text=recovered_text,
+            transition_ms=transition_ms,
+        )
+        if recovered_text:
+            fb.utterances_recovered += 1
+            self.metrics.voice_fallback_utterances_recovered += 1
+            await self._on_event(LiveEvent("transcript_in", text=recovered_text, final=True))
+        return {
+            "ok": True,
+            "active": True,
+            "reason": reason,
+            "buffered_bytes": len(buffered_pcm),
+            "recovered_text": recovered_text,
+            "transition_ms": transition_ms,
+        }
+
+    async def speak_local_fallback(self, text: str) -> bytes:
+        """Synthesize reply via local Kokoro (:18093), honoring echo/ducking guard and jitter buffer."""
+        if not text.strip() or self.local_voice_fallback is None:
+            return b""
+        pcm = await self.local_voice_fallback.synthesize(text)
+        if not pcm:
+            return b""
+        if self._user_vad_active:
+            self.metrics.echo_suppressed_chunks += 1
+            return b""
+        self.jitter.push(pcm)
+        for chunk in self.jitter.drain_ready(force=True):
+            await self.s.emit_media(3, chunk)
+        return pcm
 
     def _record_turn_latency(self) -> None:
         if not self._turn_responded and self._last_user_end_t is not None:
@@ -704,10 +802,9 @@ class LiveAgent:
         else:
             self.metrics.socket_continuities += 1
 
-        # Drop any active agent voice output immediately.
-        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S or self.agent_text:
-            self.playing_until = NOT_PLAYING
-            self.agent_text = ""
+        # Drop any active agent voice output immediately and emit deterministic `audio_flush`.
+        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S or self.agent_text or self.jitter.buffered_ms > 0:
+            await self.emit_audio_flush(reason=reason)
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
 
@@ -836,14 +933,22 @@ class LiveAgent:
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
+                # Full-duplex echo/ducking guard: suppress local TTS playback while user VAD is active.
+                if self.duplex and self._user_vad_active:
+                    self.metrics.echo_suppressed_chunks += 1
+                    return
                 self._record_turn_latency()
+                self.jitter.push(ev.audio)
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
-                await s.emit_media(3, ev.audio)
+                chunks = self.jitter.drain_ready(force=True)
+                for chunk in chunks:
+                    await s.emit_media(3, chunk)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             self._in_user_turn = bool(ev.active)
+            self._user_vad_active = bool(ev.active)
             if ev.active:
                 self.metrics.acoustic_vad_starts += 1
                 self.user_text = ""
@@ -858,8 +963,7 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
-            self.agent_text = ""
-            self.playing_until = NOT_PLAYING
+            await self.emit_audio_flush(reason="interrupted")
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
@@ -1471,5 +1575,11 @@ class LiveAgent:
             "acoustic_vad_starts": m.acoustic_vad_starts,
             "acoustic_voiced_frames": m.acoustic_voiced_frames,
             "turn_latency_p50_ms": _median_ms(m.turn_latencies_ms),
+            "audio_flushes": m.audio_flushes,
+            "last_audio_flush_ms": m.last_audio_flush_ms,
+            "echo_suppressed_chunks": m.echo_suppressed_chunks,
+            "voice_fallback_transitions": m.voice_fallback_transitions,
+            "voice_fallback_utterances_recovered": m.voice_fallback_utterances_recovered,
+            "jitter": self.jitter.telemetry(),
             "errors": m.errors[-5:],
         }

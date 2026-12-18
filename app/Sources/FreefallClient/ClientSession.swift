@@ -175,6 +175,7 @@ public final class ClientSession {
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
     lazy var voice = VoicePlayer()
+    public lazy var pcm24kStream = StreamingPCM24kBuffer(onFlush: { [weak self] in self?.voice.flush() })
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
@@ -296,7 +297,11 @@ public final class ClientSession {
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] m in
             guard let self, self.mayTalk, m.kind == .voice, self.speakLive, !self.stopped else { return }
-            self.voice.play(m.payload)
+            if self.pcm24kStream.enqueue(m.payload) {
+                for chunk in self.pcm24kStream.drainReady(force: true) {
+                    self.voice.play(chunk)
+                }
+            }
         }
         connection.onClose = { [weak self] why in
             self?.events.disconnected(why)
@@ -986,10 +991,15 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
-                if a.interrupted == true { voice.flush() }
+                if a.who == "user" { pcm24kStream.userVADActive = a.active }
+                if a.interrupted == true { pcm24kStream.flush(reason: "interrupted") }
                 if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
+        case "audio_flush":
+            pcm24kStream.flush(reason: "audio_flush")
+        case "live.voice.fallback":
+            pcm24kStream.recordFallbackTransition()
         case EventType.clockReport:
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:

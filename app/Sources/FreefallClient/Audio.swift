@@ -409,3 +409,206 @@ public final class PushToTalkAudioDucker {
         restore()
     }
 }
+
+/// Latency and continuity counters for the 24 kHz streaming PCM playback buffer.
+public struct PCM24kStreamTelemetry: Equatable, Sendable {
+    public var bufferedMs: Double
+    public var targetMs: Double
+    public var jitterMs: Double
+    public var flushCount: Int
+    public var lastFlushMs: Double
+    public var maxFlushMs: Double
+    public var fallbackTransitions: Int
+    public var suppressedEchoChunks: Int
+    public var packetsReceived: Int
+    public var packetsPlayed: Int
+    public var packetsDropped: Int
+    public var activeVoiceRoute: String
+
+    public init(
+        bufferedMs: Double = 0,
+        targetMs: Double = 30,
+        jitterMs: Double = 0,
+        flushCount: Int = 0,
+        lastFlushMs: Double = 0,
+        maxFlushMs: Double = 0,
+        fallbackTransitions: Int = 0,
+        suppressedEchoChunks: Int = 0,
+        packetsReceived: Int = 0,
+        packetsPlayed: Int = 0,
+        packetsDropped: Int = 0,
+        activeVoiceRoute: String = "gemini-live-duplex-1"
+    ) {
+        self.bufferedMs = bufferedMs
+        self.targetMs = targetMs
+        self.jitterMs = jitterMs
+        self.flushCount = flushCount
+        self.lastFlushMs = lastFlushMs
+        self.maxFlushMs = maxFlushMs
+        self.fallbackTransitions = fallbackTransitions
+        self.suppressedEchoChunks = suppressedEchoChunks
+        self.packetsReceived = packetsReceived
+        self.packetsPlayed = packetsPlayed
+        self.packetsDropped = packetsDropped
+        self.activeVoiceRoute = activeVoiceRoute
+    }
+}
+
+/// Low-latency 24 kHz mono PCM16LE streaming jitter buffer for Live playback.
+///
+/// Tracks packet sequence order, adapts target depth inside 20-80 ms, suppresses
+/// playback while full-duplex user VAD is active (echo guard), flushes queued
+/// output in <20 ms on `audio_flush` / barge-in events, and records fallback
+/// transitions (`gemini-live-duplex-1` -> local Whisper :18092 + Kokoro :18093).
+public final class StreamingPCM24kBuffer: @unchecked Sendable {
+    public static let sampleRate: Double = 24_000
+    public static let bytesPerMs: Double = 48.0  // 24000 Hz * 2 bytes / 1000 ms
+    public static let minTargetMs: Double = 20.0
+    public static let maxTargetMs: Double = 80.0
+
+    private struct Packet {
+        let seq: UInt64
+        let pcm: Data
+        let durationMs: Double
+    }
+
+    private let lock = NSLock()
+    private var queue: [Packet] = []
+    private var nextAutoSeq: UInt64 = 1
+    private var minAcceptedSeq: UInt64 = 0
+    private var lastArrival: TimeInterval?
+    private var lastDurationMs: Double = 20.0
+    private var bufferedMsValue: Double = 0.0
+    private var targetMsValue: Double
+    private var jitterMsValue: Double = 0.0
+    private var flushCountValue: Int = 0
+    private var lastFlushMsValue: Double = 0.0
+    private var maxFlushMsValue: Double = 0.0
+    private var fallbackTransitionsValue: Int = 0
+    private var suppressedEchoChunksValue: Int = 0
+    private var packetsReceivedValue: Int = 0
+    private var packetsPlayedValue: Int = 0
+    private var packetsDroppedValue: Int = 0
+    private var activeVoiceRouteValue: String = "gemini-live-duplex-1"
+    private var userVADActiveValue: Bool = false
+
+    /// Optional hardware flush callback (e.g. `VoicePlayer.flush()`).
+    public var onFlush: (() -> Void)?
+
+    public init(initialTargetMs: Double = 30.0, onFlush: (() -> Void)? = nil) {
+        self.targetMsValue = min(Self.maxTargetMs, max(Self.minTargetMs, initialTargetMs))
+        self.onFlush = onFlush
+    }
+
+    public var userVADActive: Bool {
+        get { lock.withLock { userVADActiveValue } }
+        set { lock.withLock { userVADActiveValue = newValue } }
+    }
+
+    /// Enqueue a 24 kHz PCM16LE chunk. Returns false if dropped (echo-suppressed, stale, or empty).
+    @discardableResult
+    public func enqueue(_ pcm: Data, seq: UInt64? = nil, now: TimeInterval = CFAbsoluteTimeGetCurrent()) -> Bool {
+        guard !pcm.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if userVADActiveValue {
+            suppressedEchoChunksValue += 1
+            packetsDroppedValue += 1
+            return false
+        }
+        let assigned: UInt64
+        if let s = seq {
+            assigned = s
+            if s >= nextAutoSeq { nextAutoSeq = s + 1 }
+        } else {
+            assigned = nextAutoSeq
+            nextAutoSeq += 1
+        }
+        if assigned <= minAcceptedSeq || queue.contains(where: { $0.seq == assigned }) {
+            packetsDroppedValue += 1
+            return false
+        }
+        let durMs = Double(pcm.count) / Self.bytesPerMs
+        if let prev = lastArrival {
+            let interMs = max(0.0, (now - prev) * 1000.0)
+            let deviation = abs(interMs - lastDurationMs)
+            jitterMsValue = jitterMsValue + (deviation - jitterMsValue) / 8.0
+            let adapted = Self.minTargetMs + jitterMsValue * 1.5
+            targetMsValue = min(Self.maxTargetMs, max(Self.minTargetMs, adapted))
+        }
+        lastArrival = now
+        lastDurationMs = max(5.0, durMs)
+        queue.append(Packet(seq: assigned, pcm: pcm, durationMs: durMs))
+        queue.sort { $0.seq < $1.seq }
+        bufferedMsValue += durMs
+        packetsReceivedValue += 1
+        return true
+    }
+
+    /// Drain ordered 24 kHz PCM chunks ready for playback.
+    public func drainReady(force: Bool = false) -> [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !queue.isEmpty else { return [] }
+        if !force && bufferedMsValue < targetMsValue { return [] }
+        let out = queue.map(\.pcm)
+        packetsPlayedValue += out.count
+        queue.removeAll(keepingCapacity: true)
+        bufferedMsValue = 0.0
+        return out
+    }
+
+    /// Immediately flush queued 24 kHz playback on `audio_flush` / barge-in (<20 ms).
+    @discardableResult
+    public func flush(reason: String = "barge_in") -> Double {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let callback: (() -> Void)?
+        lock.lock()
+        let dropped = queue.count
+        if let maxSeq = queue.map(\.seq).max() {
+            minAcceptedSeq = max(minAcceptedSeq, maxSeq)
+        }
+        queue.removeAll(keepingCapacity: true)
+        bufferedMsValue = 0.0
+        lastArrival = nil
+        flushCountValue += 1
+        packetsDroppedValue += dropped
+        callback = onFlush
+        lock.unlock()
+
+        callback?()
+        let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        lock.lock()
+        lastFlushMsValue = elapsedMs
+        maxFlushMsValue = max(maxFlushMsValue, elapsedMs)
+        lock.unlock()
+        return elapsedMs
+    }
+
+    /// Record an automatic voice route transition (e.g. cloud drop -> local Whisper :18092 + Kokoro :18093).
+    public func recordFallbackTransition(to route: String = "local:whisper-18092+kokoro-18093") {
+        lock.lock()
+        fallbackTransitionsValue += 1
+        activeVoiceRouteValue = route
+        lock.unlock()
+    }
+
+    public var telemetry: PCM24kStreamTelemetry {
+        lock.withLock {
+            PCM24kStreamTelemetry(
+                bufferedMs: (bufferedMsValue * 100).rounded() / 100,
+                targetMs: (targetMsValue * 100).rounded() / 100,
+                jitterMs: (jitterMsValue * 100).rounded() / 100,
+                flushCount: flushCountValue,
+                lastFlushMs: (lastFlushMsValue * 1000).rounded() / 1000,
+                maxFlushMs: (maxFlushMsValue * 1000).rounded() / 1000,
+                fallbackTransitions: fallbackTransitionsValue,
+                suppressedEchoChunks: suppressedEchoChunksValue,
+                packetsReceived: packetsReceivedValue,
+                packetsPlayed: packetsPlayedValue,
+                packetsDropped: packetsDroppedValue,
+                activeVoiceRoute: activeVoiceRouteValue
+            )
+        }
+    }
+}
