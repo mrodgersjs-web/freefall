@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import struct
 import sys
 import tempfile
@@ -285,17 +286,51 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+def _socket_stat(path: Path) -> os.stat_result | None:
+    """The unix socket now at `path`, or None when there is none."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info if stat.S_ISSOCK(info.st_mode) else None
+
+
+def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
+    """Remove the unix control socket this brain made. Closing the server does
+    not remove the file before Python 3.13, so every stopped brain left
+    control-<port>.sock behind (public #1931; also #808). A file that is no
+    longer the one we made (same device and inode) is left alone."""
+    try:
+        now = path.stat()
+    except FileNotFoundError:
+        return
+    if (now.st_dev, now.st_ino) == (ours.st_dev, ours.st_ino):
+        path.unlink(missing_ok=True)
+
+
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
-        if sys.platform == "win32":
-            control = await _start_windows_control(hub, path)
-        else:
-            control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            try:
-                await asyncio.Future()
-            finally:
-                # Before the control server closes: it would wait for them.
-                await hub.cancel_control()
+        ours = None
+        try:
+            if sys.platform == "win32":
+                control = await _start_windows_control(hub, path)
+            else:
+                try:
+                    control = await asyncio.start_unix_server(hub.control, path)
+                except asyncio.CancelledError:
+                    # A stop that lands after the bind, before the server is
+                    # returned: the file is ours and exists by then.
+                    ours = _socket_stat(path)
+                    raise
+                ours = _socket_stat(path)
+            async with control:
+                try:
+                    await asyncio.Future()
+                finally:
+                    # Before the control server closes: it would wait for them.
+                    await hub.cancel_control()
+        finally:
+            if ours is not None:
+                _remove_if_ours(path, ours)

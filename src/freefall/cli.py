@@ -1787,20 +1787,79 @@ def exit_with_app(stdin=None) -> None:
     """Freefall.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
     stale brain with old keys never outlives the app."""
+    import functools
     import signal
     import threading
 
-    stream = stdin or sys.stdin.buffer
+    # The real stdin is read through its file descriptor: a thread blocked in
+    # sys.stdin.buffer.read() holds the buffer's lock, and a brain that shuts
+    # down cleanly then aborts with "Fatal Python error: could not acquire
+    # lock for <stdin> at interpreter shutdown" (public #1931).
+    read = stdin.read if stdin is not None else functools.partial(os.read, sys.stdin.fileno())
 
     def watch():
         try:
-            while stream.read(4096):
+            while read(4096):
                 pass
         except (OSError, ValueError):
             pass
+        # Started here, not only by the SIGTERM handler: a loop stuck in a
+        # blocking call never runs that handler, and nobody else stops a
+        # brain whose app has gone (public #1931).
+        hard_stop_after(TERM_GRACE_S)
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
+
+
+# How long a brain asked to stop with SIGTERM may take to shut down before it
+# exits anyway. The app sends SIGKILL after 3 s; a brain whose app went away
+# (exit_with_app) has nobody else to stop it.
+TERM_GRACE_S = 5.0
+
+
+def hard_stop_after(seconds: float) -> None:
+    """Exit `seconds` from now even if shutdown hangs, so a brain asked to stop
+    never outlives its app (the guarantee exit_with_app gives)."""
+    import threading
+
+    def stop():
+        time.sleep(seconds)
+        os._exit(143)
+
+    threading.Thread(target=stop, name="hard-stop", daemon=True).start()
+
+
+async def until_terminated(coro):
+    """Run `coro`; on POSIX the first SIGTERM cancels it the way Ctrl+C does, so
+    serve closes its sessions and removes its control socket (public #1931).
+    The Mac app stops its brain with SIGTERM, and exit_with_app sends one when
+    the app goes away; by default SIGTERM killed the brain before any cleanup.
+    A second SIGTERM kills at once, and hard_stop_after bounds a hung shutdown."""
+    import signal
+
+    task = asyncio.ensure_future(coro)
+    if sys.platform == "win32":
+        return await task
+    loop = asyncio.get_running_loop()
+    terminated = False
+
+    def on_sigterm():
+        nonlocal terminated
+        terminated = True
+        loop.remove_signal_handler(signal.SIGTERM)  # the default again: a second one kills
+        hard_stop_after(TERM_GRACE_S)
+        task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if terminated and task.cancelled():
+            return None
+        raise
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
 
 
 def cmd_serve(args):
@@ -1849,7 +1908,7 @@ def cmd_serve(args):
         flush=True,
     )
     try:
-        asyncio.run(serve(args.host, args.port, cfg))
+        asyncio.run(until_terminated(serve(args.host, args.port, cfg)))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
