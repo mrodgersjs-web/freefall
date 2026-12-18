@@ -133,6 +133,7 @@ class Found:
     score: float = 1.0
     role: str = ""
     dom_node: int | None = None
+    handle: Any = None  # normalized NodeHandle when sourced from CDP DOM / browser-harness
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -305,9 +306,22 @@ class Resolver:
         score: float,
         *,
         override_xy: tuple[int, int] | None = None,
+        snap=None,
     ) -> Found:
         x, y = override_xy if override_xy is not None else (int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2))
         dom_node = c.get("dom_node")
+        handle = None
+        if isinstance(dom_node, int) and c.get("source") in ("cdp_dom", "browser_harness"):
+            from .jev_browser import normalize_node_handle
+
+            guard = c.get("guard")
+            if guard is None and snap is not None and isinstance(getattr(snap, "guards", None), dict):
+                guard = snap.guards.get(str(dom_node), snap.guards.get(dom_node))
+            transport = getattr(self.browser, "transport", None) or getattr(snap, "transport", None) or "cdp_ws"
+            cand = dict(c)
+            if override_xy is not None:
+                cand["cx"], cand["cy"] = x, y
+            handle = normalize_node_handle(cand, guard=guard, transport=transport)
         return Found(
             x,
             y,
@@ -317,11 +331,12 @@ class Resolver:
             score,
             c.get("role", ""),
             dom_node=dom_node if isinstance(dom_node, int) else None,
+            handle=handle,
         )
 
     async def _verified_xy(self, c: dict, snap) -> tuple[int, int] | None:
         """If candidate comes from CDP DOM, hit-test & refresh coordinates before clicking."""
-        if self.browser is None or c.get("source") != "cdp_dom":
+        if self.browser is None or c.get("source") not in ("cdp_dom", "browser_harness"):
             return None
         dom_node = c.get("dom_node")
         if not isinstance(dom_node, int):
@@ -440,10 +455,10 @@ class Resolver:
                 m = match_ax(target, cands)
                 if m:
                     c, s = m
-                    if c.get("source") == "cdp_dom":
+                    if c.get("source") in ("cdp_dom", "browser_harness"):
                         xy = await self._verified_xy(c, snap)
                         self.stats["cdp_fast"] += 1
-                        return self._found(c, "cdp_dom", t0, s, override_xy=xy)
+                        return self._found(c, "cdp_dom", t0, s, override_xy=xy, snap=snap)
                     self.stats["ax"] += 1
                     return self._found(c, "ax", t0, s)
 
@@ -462,10 +477,10 @@ class Resolver:
         if cands and self.chooser is not None:
             c = await self._choose(target, cands, snap=snap)
             if c is not None:
-                if c.get("source") == "cdp_dom":
+                if c.get("source") in ("cdp_dom", "browser_harness"):
                     xy = await self._verified_xy(c, snap)
                     self.stats["jev_dom_choice"] += 1
-                    return self._found(c, "jev+dom", t0, 0.85, override_xy=xy)
+                    return self._found(c, "jev+dom", t0, 0.85, override_xy=xy, snap=snap)
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
 

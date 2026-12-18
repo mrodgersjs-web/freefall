@@ -319,6 +319,8 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        self._browser = None
+        self._pending_jev_action = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -1004,6 +1006,24 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    def get_browser(self):
+        """Return the active JevBrowserBridge for Live or BrainLoop direct actions, if configured."""
+        live_browser = getattr(getattr(self.live, "resolver", None), "browser", None)
+        if live_browser is not None:
+            return live_browser
+        if self._browser is not None:
+            return self._browser
+        cdp_url = getattr(self.cfg, "browser_cdp_url", "")
+        if not cdp_url:
+            return None
+        try:
+            from ..live.jev_browser import JevBrowserBridge
+
+            self._browser = JevBrowserBridge(cdp_url)
+            return self._browser
+        except Exception:
+            return None
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -1024,6 +1044,8 @@ class Session:
                 escalation = get_provider(cfg.escalation_provider, cfg)
             except Exception as exc:
                 log(f"escalation provider skipped ({cfg.escalation_provider}): {type(exc).__name__}")
+        pending_jev = self._pending_jev_action
+        self._pending_jev_action = None
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             escalation_provider=escalation,
@@ -1040,6 +1062,8 @@ class Session:
             telemetry=self.telemetry,
             frames_held=lambda: self.frame_readiness.frames_held,
             frame_ready=self.frame_readiness.is_ready,
+            browser=None if guide else self.get_browser(),
+            pending_jev_action=pending_jev,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
@@ -1691,6 +1715,9 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            if self._browser is not None:
+                browser, self._browser = self._browser, None
+                cleanup.push_async_callback(browser.close)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):

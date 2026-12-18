@@ -402,11 +402,18 @@ class Brain:
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
         escalation_provider: Provider | None = None,
+        browser=None,
+        pending_jev_action=None,
     ):
         self.provider = provider
         self._primary_provider = provider
         self.escalation_provider = escalation_provider
         self._escalated = False
+        self.browser = browser
+        self._pending_jev_action = pending_jev_action
+        self._active_dom_handle = None
+        self._active_select_handle = None
+        self.jev_actions: list[dict] = []
         self._ctx_compressor = SlidingContextCompressor()
         self._speculative_warm_task: asyncio.Task | None = None
         # (reason, brain time the hold was reported) while the client holds
@@ -856,16 +863,24 @@ class Brain:
             self.feedback.append(line)
 
     def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+        """The smallest element of this turn's table (or JEV DOM snapshot) under a point, or None."""
         table = self.table
-        if table is None:
-            return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        if table is not None:
+            hits = [
+                (el["w"] * el["h"], n, el)
+                for n, el in table.elements.items()
+                if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+            ]
+            if hits:
+                return min(hits, key=lambda h: (h[0], h[1]))[2]
+        pending = self._pending_jev_action
+        if pending is not None and getattr(pending, "handle", None) is not None:
+            return pending.handle.as_candidate()
+        if self.browser is not None and hasattr(self.browser, "match_point"):
+            handle = self.browser.match_point(x, y)
+            if handle is not None:
+                return handle.as_candidate()
+        return None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -935,6 +950,12 @@ class Brain:
             out.append(self._hit(*self._pointer_at))
         elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
+        if v == "type":
+            pending = self._pending_jev_action
+            if pending is not None and getattr(pending, "handle", None) is not None:
+                out.append(pending.handle.as_candidate())
+            elif self._active_dom_handle is not None:
+                out.append(self._active_dom_handle.as_candidate())
         targets = [e for e in out if e]
         # Planned state after this line.
         if v in ("move", "click", "double", "scroll") and "x" in a:
@@ -1316,6 +1337,110 @@ class Brain:
                 return front
         return front
 
+    def _ax_focus_snapshot(self):
+        """Read current AX focus state for sub-30ms post-action delta verification."""
+        s = getattr(self.executor, "s", None)
+        if s is not None and isinstance(getattr(s, "state", None), dict):
+            return s.state.get("ax_focus")
+        return self.client_focus()
+
+    async def _try_jev_direct(self, cmd: Command, timing: ActionTiming, frame: Frame) -> ExecResult | None:
+        """Execute an already-safety-approved browser action via JevBrowserBridge without cursor motion.
+
+        Returns ExecResult on verified direct execution, or None to fall back to Quartz/AX executor.
+        """
+        pending = self._pending_jev_action
+        self._pending_jev_action = None
+        if self.cfg.dry_run or self.cfg.guide:
+            return None
+
+        direct = None
+        if pending is not None:
+            direct = pending
+        elif self.browser is not None:
+            from ..live.jev_browser import JevDirectAction
+
+            if cmd.verb == "click" and "x" in cmd.args and hasattr(self.browser, "match_point"):
+                h = self.browser.match_point(cmd.args["x"], cmd.args["y"])
+                if h is not None:
+                    direct = JevDirectAction(action="click", handle=h, x=cmd.args["x"], y=cmd.args["y"])
+            elif cmd.verb == "type":
+                if self._active_dom_handle is not None and getattr(self._active_dom_handle, "editable", False):
+                    direct = JevDirectAction(action="fill", handle=self._active_dom_handle, text=cmd.args["text"])
+                elif self._active_select_handle is not None:
+                    direct = JevDirectAction(action="select", handle=self._active_select_handle, value=cmd.args["text"])
+            elif cmd.verb == "scroll" and "x" in cmd.args:
+                connected = bool(getattr(self.browser, "is_connected", False)) or (
+                    getattr(self.browser, "last_snapshot", None) is not None
+                )
+                if connected:
+                    h = self.browser.match_point(cmd.args["x"], cmd.args["y"]) if hasattr(self.browser, "match_point") else None
+                    direct = JevDirectAction(
+                        action="scroll",
+                        handle=h,
+                        dx=cmd.args["dx"],
+                        dy=cmd.args["dy"],
+                        x=cmd.args["x"],
+                        y=cmd.args["y"],
+                    )
+
+        if direct is None:
+            return None
+
+        if self.browser is None:
+            # Single-line fill @"target" "text" without a DOM bridge: click field first via Quartz/AX, then let type run.
+            if direct.action == "fill" and direct.fallback_click_xy is not None:
+                fx, fy = direct.fallback_click_xy
+                click_cmd = Command("click", {"x": fx, "y": fy, "button": "left", "count": 1}, f"click {fx} {fy}")
+                click_res = await self.executor.execute(click_cmd, frame)
+                if click_res.error:
+                    return ExecResult(cmd, error=click_res.error)
+            return None
+
+        is_darwin = resolve_platform(self.cfg.platform) == "macos"
+        act_res = await self.browser.act_verified(
+            direct.action,
+            handle=direct.handle,
+            text=direct.text,
+            value=direct.value,
+            dx=direct.dx,
+            dy=direct.dy,
+            x=direct.x,
+            y=direct.y,
+            ax_focus_fn=self._ax_focus_snapshot,
+            is_darwin=is_darwin,
+        )
+        self.jev_actions.append(act_res.as_dict())
+        if act_res.ok:
+            if direct.action == "click" and direct.handle is not None:
+                if direct.handle.editable:
+                    self._active_dom_handle = direct.handle
+                    self._active_select_handle = None
+                elif direct.handle.kind == "select":
+                    self._active_select_handle = direct.handle
+                    self._active_dom_handle = None
+                else:
+                    self._active_dom_handle = None
+                    self._active_select_handle = None
+            elif direct.action in ("select", "scroll"):
+                self._active_select_handle = None
+            timing.extra["jev_direct"] = act_res.as_dict()
+            self._log("jev_direct_act", **act_res.as_dict())
+            return ExecResult(cmd, posted_t=self.clock.now())
+
+        # Stale, covered, missing node, or bridge error: clear cached handles and fall back to Quartz/AX.
+        self._active_dom_handle = None
+        self._active_select_handle = None
+        timing.extra["jev_fallback"] = act_res.reason
+        self._log("jev_direct_fallback", action=direct.action, reason=act_res.reason, retried=act_res.retried)
+        if direct.action == "fill" and direct.fallback_click_xy is not None:
+            fx, fy = direct.fallback_click_xy
+            click_cmd = Command("click", {"x": fx, "y": fy, "button": "left", "count": 1}, f"click {fx} {fy}")
+            click_res = await self.executor.execute(click_cmd, frame)
+            if click_res.error:
+                return ExecResult(cmd, error=click_res.error)
+        return None
+
     async def _dispatch(
         self,
         cmd: Command,
@@ -1441,9 +1566,13 @@ class Brain:
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
-            res = await self.executor.execute(
-                replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
-            )
+            jev_res = await self._try_jev_direct(cmd, timing, frame)
+            if jev_res is not None:
+                res = jev_res
+            else:
+                res = await self.executor.execute(
+                    replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
+                )
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return

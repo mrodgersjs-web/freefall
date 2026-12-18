@@ -45,9 +45,18 @@
     }
     return null;
   };
-  cache.pageKey = () => [performance.timeOrigin, location.href, scrollX, scrollY, innerWidth, innerHeight,
+  cache.pageKey = () => [performance.timeOrigin, location.href, scrollX, scrollY,
+    document.documentElement ? document.documentElement.scrollTop : 0,
+    document.documentElement ? document.documentElement.scrollLeft : 0,
+    innerWidth, innerHeight,
+    document.activeElement ? identity(document.activeElement) : 0,
+    document.body.getElementsByTagName('*').length,
     [...document.querySelectorAll('input,textarea,select')].filter(safe)
-      .map(e => [identity(e), e.value, e.checked, e.selectedIndex, e.disabled, e.readOnly])];
+      .map(e => [identity(e), e.value, e.checked, e.selectedIndex, e.disabled, e.readOnly]),
+    [...document.querySelectorAll('[aria-expanded],[aria-selected],[aria-checked],[aria-pressed]')]
+      .slice(0, 80)
+      .map(e => [identity(e), e.getAttribute('aria-expanded'), e.getAttribute('aria-selected'),
+        e.getAttribute('aria-checked'), e.getAttribute('aria-pressed')])];
   cache.guard = e => {
     if (!e?.isConnected || !visible(e)) return null;
     const scope = e.closest('form,dialog,[role="dialog"],article,li,tr,[role="row"]') || e.parentElement;
@@ -66,6 +75,50 @@
     const top = document.elementFromPoint(x, y);
     if (!top || (!e.contains(top) && !top.contains(e))) return null;
     return {x, y, rect: {x: r.x, y: r.y, w: r.width, h: r.height}, guard: cache.guard(e)};
+  };
+  cache.selectOption = (nodeId, wanted) => {
+    const hit = cache.hitTest(nodeId);
+    if (!hit) return null;
+    const e = cache.nodes.get(nodeId);
+    if (!e) return null;
+    if (e.tagName === 'SELECT') {
+      const opts = [...e.options];
+      const raw = String(wanted ?? '');
+      const low = raw.trim().toLowerCase();
+      let idx = -1;
+      if (typeof wanted === 'number' && Number.isInteger(wanted) && wanted >= 0 && wanted < opts.length) {
+        idx = wanted;
+      } else {
+        idx = opts.findIndex(o => o.value === raw || o.text.trim() === raw);
+        if (idx < 0) idx = opts.findIndex(o => o.value.toLowerCase() === low || o.text.trim().toLowerCase() === low);
+      }
+      if (idx < 0 || !opts[idx] || opts[idx].disabled) return {error: 'option_not_found', guard: hit.guard};
+      const opt = opts[idx];
+      e.focus();
+      e.selectedIndex = idx;
+      e.value = opt.value;
+      e.dispatchEvent(new Event('input', {bubbles: true}));
+      e.dispatchEvent(new Event('change', {bubbles: true}));
+      return {x: hit.x, y: hit.y, rect: hit.rect, guard: hit.guard,
+        value: opt.value, label: opt.text.trim(), selectedIndex: idx, needsClick: false};
+    }
+    const raw = String(wanted ?? '').trim();
+    const low = raw.toLowerCase();
+    const ctrlId = e.getAttribute('aria-controls') || e.getAttribute('aria-owns') || '';
+    const scope = (ctrlId && document.getElementById(ctrlId)) || e.closest('[role="listbox"],[role="menu"]') || e;
+    const candidates = [...scope.querySelectorAll('[role="option"],[role="menuitemradio"],[role="tab"]')];
+    const match = candidates.find(o => !o.matches(':disabled,[aria-disabled="true"]') && visible(o) &&
+      (name(o).trim().toLowerCase() === low || (o.getAttribute('data-value') || '').toLowerCase() === low));
+    const target = match || (['option', 'menuitemradio', 'tab'].includes(role(e)) ? e : null);
+    if (!target) return {error: 'option_not_found', guard: hit.guard};
+    const tr = target.getBoundingClientRect();
+    const tx = tr.x + tr.width / 2, ty = tr.y + tr.height / 2;
+    if (tr.width <= 0 || tr.height <= 0 || tx < 0 || ty < 0 || tx >= innerWidth || ty >= innerHeight) return null;
+    const top = document.elementFromPoint(tx, ty);
+    if (!top || (!target.contains(top) && !top.contains(target))) return null;
+    return {x: tx, y: ty, rect: {x: tr.x, y: tr.y, w: tr.width, h: tr.height}, guard: hit.guard,
+      value: raw || name(target).trim(), label: name(target).trim(),
+      selectedIndex: match ? candidates.indexOf(match) : 0, needsClick: true};
   };
   const actions = [];
   for (const e of document.querySelectorAll(selector)) {

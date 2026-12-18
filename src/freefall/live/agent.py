@@ -27,10 +27,11 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
+from .jev_browser import JevDirectAction
 from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
@@ -120,6 +121,10 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
+_DIRECT_REF_VAL = re.compile(
+    r'^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?(fill|select)\s+@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)\s+(.+?)\s*`?$',
+    re.I,
+)
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
@@ -313,6 +318,7 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        self._last_dom_handle: Any = None
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -632,11 +638,74 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
-    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+    @staticmethod
+    def _unquote_arg(raw: str) -> str:
+        s = raw.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+            inner = s[1:-1]
+            return inner.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+        return s
+
+    async def _resolve_line_with_action(
+        self, line: str, *, last_dom_handle: Any = None
+    ) -> tuple[str | None, str | None, JevDirectAction | None, Any]:
+        """Resolve @"target" / @tN and attach a typed JevDirectAction when a browser node matches.
+
+        Returns `(resolved_line, error, direct_action, next_dom_handle)`.
+        """
+        frame = self.s.ring.newest()
+        w = frame.width if frame else None
+        h = frame.height if frame else None
+
+        m_dir = _DIRECT_REF_VAL.match(line)
+        if m_dir:
+            verb = m_dir.group(1).lower()
+            desc = m_dir.group(2) or m_dir.group(3)
+            if desc:
+                f = await self.resolver.find(desc)
+                if f is None:
+                    return None, f"could not find {desc!r} on screen", None, None
+                self._ref(f)
+            else:
+                f = self.refs.get(m_dir.group(4))
+                if f is None:
+                    return None, f"unknown ref {m_dir.group(4)}", None, None
+            arg_val = self._unquote_arg(m_dir.group(5))
+            if verb == "fill":
+                resolved = f"type {quote(arg_val)}"
+                p = parse_line(resolved, width=w, height=h)
+                if isinstance(p, Rejected):
+                    return None, f"bad line {line!r}: {p.reason}", None, None
+                if p is None:
+                    return None, f"not a command: {line!r}", None, None
+                action = JevDirectAction(
+                    action="fill",
+                    handle=getattr(f, "handle", None),
+                    text=arg_val,
+                    x=f.x,
+                    y=f.y,
+                    fallback_click_xy=(f.x, f.y),
+                )
+                return resolved, None, action, getattr(f, "handle", None)
+            # select @"target" "value" -> safety-gated through click X Y with target + option metadata
+            resolved = f"click {f.x} {f.y}"
+            p = parse_line(resolved, width=w, height=h)
+            if isinstance(p, Rejected):
+                return None, f"bad line {line!r}: {p.reason}", None, None
+            action = JevDirectAction(
+                action="select",
+                handle=getattr(f, "handle", None),
+                value=arg_val,
+                x=f.x,
+                y=f.y,
+                fallback_click_xy=(f.x, f.y),
+            )
+            return resolved, None, action, getattr(f, "handle", None)
+
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        matched_found: Found | None = None
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -649,22 +718,22 @@ class LiveAgent:
                 if desc:
                     f = await self.resolver.find(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
+                        return None, f"could not find {desc!r} on screen", None, None
                     self._ref(f)
                 else:
                     f = self.refs.get(m.group(3))
                     if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                        return None, f"unknown ref {m.group(3)}", None, None
+                matched_found = f
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
             resolved = "".join(parts)
-        frame = self.s.ring.newest()
-        p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
+        p = parse_line(resolved, width=w, height=h)
         if isinstance(p, Rejected):
-            return None, f"bad line {line!r}: {p.reason}"
+            return None, f"bad line {line!r}: {p.reason}", None, None
         if p is None:
-            return None, f"not a command: {line!r}"
+            return None, f"not a command: {line!r}", None, None
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -676,8 +745,41 @@ class LiveAgent:
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
-        return resolved, None
+                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', None, None
+
+        direct: JevDirectAction | None = None
+        next_handle = last_dom_handle
+        found_handle = getattr(matched_found, "handle", None) if matched_found is not None else None
+        has_browser = getattr(self.resolver, "browser", None) is not None
+        if p.verb == "click" and found_handle is not None:
+            direct = JevDirectAction(action="click", handle=found_handle, x=p.args["x"], y=p.args["y"])
+            next_handle = found_handle if (found_handle.editable or found_handle.kind == "select") else None
+        elif p.verb == "click":
+            next_handle = None
+        elif p.verb == "type" and last_dom_handle is not None and has_browser:
+            if getattr(last_dom_handle, "kind", "") == "select":
+                direct = JevDirectAction(action="select", handle=last_dom_handle, value=p.args["text"])
+            elif getattr(last_dom_handle, "editable", False):
+                direct = JevDirectAction(action="fill", handle=last_dom_handle, text=p.args["text"])
+        elif p.verb == "scroll" and (found_handle is not None or has_browser):
+            direct = JevDirectAction(
+                action="scroll",
+                handle=found_handle,
+                dx=p.args["dx"],
+                dy=p.args["dy"],
+                x=p.args["x"],
+                y=p.args["y"],
+            )
+        return resolved, None, direct, next_handle
+
+    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
+        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        resolved, err, _, _ = await self._resolve_line_with_action(line)
+        return resolved, err
+
+    async def act(self, lines: list[str] | str = ()) -> dict:
+        """Alias for `tool_act` so callers can invoke `LiveAgent.act(lines)` directly."""
+        return await self.tool_act(lines)
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
@@ -705,18 +807,41 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                last_dom = self._last_dom_handle
                 for line in batch:
-                    resolved, err = await self._resolve_line(line.strip())
+                    resolved, err, direct, next_dom = await self._resolve_line_with_action(
+                        line.strip(), last_dom_handle=last_dom
+                    )
                     if err:
                         return {"ok": False, "done": done, "error": err}
-                    out = await self.s.live_act([resolved])
+                    had_attr = hasattr(self.s, "_pending_jev_action")
+                    prev_pending = getattr(self.s, "_pending_jev_action", None)
+                    if direct is not None:
+                        try:
+                            setattr(self.s, "_pending_jev_action", direct)
+                        except Exception:
+                            pass
+                    try:
+                        out = await self.s.live_act([resolved])
+                    finally:
+                        if direct is not None:
+                            try:
+                                if had_attr:
+                                    setattr(self.s, "_pending_jev_action", prev_pending)
+                                else:
+                                    delattr(self.s, "_pending_jev_action")
+                            except Exception:
+                                pass
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
+                        self._last_dom_handle = None
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    last_dom = next_dom
+                    self._last_dom_handle = next_dom
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
