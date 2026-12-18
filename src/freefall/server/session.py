@@ -42,6 +42,7 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .frame_readiness import FrameReadiness
 from . import routines
 
 HEADER = struct.Struct(">BdI")
@@ -266,6 +267,7 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.frame_readiness = FrameReadiness(self.clock, self.ring)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -308,7 +310,6 @@ class Session:
         # Unlike held, Paused and Listening keep it: the terminal keeps the line.
         self.typed_line = TypedLine()
         self.status = "Listening"
-        self.fresh_after = None
         self.capture = None
         self.transcription = None
         # Transcribes push to talk in the pause before the keys are released
@@ -333,15 +334,6 @@ class Session:
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
         self.owner = False
-        # (reason, brain time it was reported) while the client holds screen
-        # frames because it cannot hide a password field or has no
-        # Accessibility access (client.state frames_held). Turns and Live
-        # actions wait: the newest frame may be stale.
-        self.frames_held: tuple[str, float] | None = None
-        # A clear report can precede its JPEG. Keep the hold's generation so
-        # neither that gap nor a later command can reuse a pre-hold frame.
-        self._frame_hold: tuple[str, float] | None = None
-        self._frame_generation = 0
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -391,6 +383,18 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+
+    @property
+    def frames_held(self):
+        return self.frame_readiness.frames_held
+
+    @property
+    def fresh_after(self):
+        return self.frame_readiness.fresh_after
+
+    @fresh_after.setter
+    def fresh_after(self, value):
+        self.frame_readiness.fresh_after = value
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -585,9 +589,7 @@ class Session:
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
-        meta = {"client_ts": ts, "display": self.display}
-        if self._frame_generation:
-            meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+        meta = {"client_ts": ts, "display": self.display, **self.frame_readiness.frame_meta()}
         self.ring.push(
             Frame(
                 payload,
@@ -1009,8 +1011,8 @@ class Session:
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
-            frames_held=lambda: self.frames_held,
-            frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
+            frames_held=lambda: self.frame_readiness.frames_held,
+            frame_ready=self.frame_readiness.is_ready,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
@@ -1151,17 +1153,7 @@ class Session:
         """client.state's frames_held: a short reason while the client holds
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
-        if reason is None:
-            self.frames_held = None
-            self.ring.notify()
-            return
-        if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
-            raise ValueError("invalid frames_held")
-        if self.frames_held is None:
-            self._frame_generation += 1
-        self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
-        self._frame_hold = self.frames_held
-        self.ring.notify()
+        self.frame_readiness.note_frames_held(reason)
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
@@ -1170,48 +1162,13 @@ class Session:
         when a newer frame has since arrived. Client seq and clock ties do
         not decide this: a capture can restart, or several frames share a tick.
         """
-        if self.frames_held is not None:
-            return self.frames_held
-        frame = frame if frame is not None else self.ring.newest()
-        if self._frame_hold and (frame is None or frame.meta.get("hold_generation", 0) != self._frame_generation):
-            return self._frame_hold
-        return None
+        return self.frame_readiness.frame_hold(frame)
 
     def held_message(self):
-        if self.frames_held is not None:
-            return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
-        return "held: waiting for a fresh frame after the app resumed sending the screen"
+        return self.frame_readiness.held_message()
 
     async def fresh(self, *, allow_held=False):
-        while True:
-            if self.frames_held is not None:
-                if allow_held:
-                    return  # the planner waits for recovery within frames_held_max_s
-                raise ValueError(self.held_message())
-            after = self.fresh_after
-            if after is None and self.frame_hold() is None:
-                return
-            # A hold and its clear can both land during the wait, back to
-            # back, so frames_held alone may not show it: the generation does.
-            generation = self._frame_generation
-            if not await self.ring.wait_for(
-                lambda f, after=after, generation=generation: (
-                    self.frames_held is not None
-                    or self._frame_generation != generation
-                    or (self.frame_hold(f) is None and (after is None or f.t > after))
-                ),
-                5,
-            ):
-                raise ValueError("waiting for a fresh frame")
-            if self._frame_generation != generation and not allow_held:
-                # Any hold during the wait refuses the action, even one
-                # already cleared by now.
-                raise ValueError(self.held_message())
-            # Another hold or Stop can land while this wait is pending.
-            if self.frames_held is not None or self._frame_generation != generation or self.fresh_after != after:
-                continue
-            self.fresh_after = None
-            return
+        await self.frame_readiness.wait(allow_held=allow_held)
 
     async def _cancelled_job(self, t):
         # Closing Live can cancel a job through its delegate watcher.
