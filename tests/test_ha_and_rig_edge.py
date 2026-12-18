@@ -113,3 +113,19 @@ def test_rig_edge_decider_fails_closed_on_malformed_reply(tmp_path, monkeypatch)
     monkeypatch.setattr("freefall.decide.rig_edge.client", lambda base_url: FakeClient())
     with pytest.raises(MalformedDecision):
         asyncio.run(dec.decide([risk()], text="click Send"))
+
+
+def test_serve_notes_keeps_keyless_rig_edge_decider(tmp_path):
+    from freefall.cli import serve_notes
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'allow_cleartext_base_url = true\n'
+        'decider = "rig-edge:Kev-4B-Q8_0"\n'
+        '[base_urls]\nrig-edge = "http://192.168.68.56:18091/v1"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    notes = serve_notes(cfg)
+    assert cfg.decider == "rig-edge:Kev-4B-Q8_0"
+    assert not any("rig-edge" in n for n in notes)
