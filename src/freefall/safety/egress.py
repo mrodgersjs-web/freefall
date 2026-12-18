@@ -54,6 +54,14 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
             return True
         if vendor == "structured":  # structured:<provider spec>
             return bool(rest) and is_local("provider", rest, cfg)
+        if vendor in ("cascade", "google-jev"):
+            from ..decide.cascade import parse_stage_specs
+
+            try:
+                stages = parse_stage_specs(rest if vendor == "cascade" else "google-jev")
+            except ValueError:
+                return False
+            return bool(stages) and all(is_local("decider", s, cfg) for s in stages)
         return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
     if vendor in OFFLINE_PROVIDERS:
         return True

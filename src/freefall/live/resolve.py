@@ -24,7 +24,7 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "textbox", "searchbox", "spinbutton", "combobox"}
 BUTTON_ROLES = {
     "AXButton",
     "AXMenuButton",
@@ -34,6 +34,15 @@ BUTTON_ROLES = {
     "AXRadioButton",
     "AXTab",
     "AXMenuItem",
+    "button",
+    "link",
+    "checkbox",
+    "radio",
+    "switch",
+    "tab",
+    "menuitem",
+    "menuitemradio",
+    "option",
 }
 ROLE_WORDS: dict[str, set[str]] = {
     "field": TEXT_ROLES,
@@ -43,10 +52,13 @@ ROLE_WORDS: dict[str, set[str]] = {
     "searchbox": TEXT_ROLES,
     "bar": TEXT_ROLES,
     "button": BUTTON_ROLES,
-    "link": {"AXLink"},
-    "checkbox": {"AXCheckBox"},
-    "tab": {"AXTab", "AXRadioButton"},
-    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "link": {"AXLink", "link"},
+    "checkbox": {"AXCheckBox", "checkbox", "switch"},
+    "switch": {"AXCheckBox", "checkbox", "switch"},
+    "radio": {"AXRadioButton", "radio"},
+    "tab": {"AXTab", "AXRadioButton", "tab"},
+    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem", "menuitem", "menuitemradio", "option"},
+    "option": {"AXMenuItem", "option", "menuitem"},
 }
 ORDINALS = {
     "first": 1,
@@ -98,7 +110,9 @@ STOP = {
     "tap",
 }
 INTERACTIVE = (
-    TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
+    TEXT_ROLES
+    | BUTTON_ROLES
+    | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText", "gridcell"}
 )
 
 
@@ -114,13 +128,17 @@ class Found:
     x: int
     y: int
     label: str
-    via: str  # "ax" | "grounder:<name>"
+    via: str  # "cdp_dom" | "ax" | "jev+dom" | "ax+choice" | "grounder:<name>"
     ms: float
     score: float = 1.0
     role: str = ""
+    dom_node: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
+        out: dict[str, Any] = {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
+        if self.dom_node is not None:
+            out["dom_node"] = self.dom_node
+        return out
 
 
 def candidate_text(c: dict) -> str:
@@ -252,8 +270,10 @@ AX_POLL_S = 0.25
 
 
 class Resolver:
-    """Tiers: AX fuzzy match (free, ms) -> a choice question over the numbered
-    AX table (Decisions API, text only) -> pixel grounder on the frame."""
+    """4-tier sub-100ms screen & browser resolver:
+    0. Parallel CDP DOM (`jev_snapshot.js`) + AX fuzzy match (zero model cost, ~3-10ms);
+    1. JEV / Gemini Decision-2 single-pass indexed choice over up to 80 unified DOM + AX items;
+    2. Pixel/ROI vision grounder on the newest frame (Blackwell / rig-vision / Gemini Computer Use)."""
 
     def __init__(
         self,
@@ -261,10 +281,11 @@ class Resolver:
         grounder: ProviderGrounder | None,
         frame: Callable[[], Frame | None],
         chooser=None,
-        max_choices: int = 40,
+        max_choices: int = 80,
         *,
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
+        browser=None,
     ):
         self.ax_query = ax_query
         self.elements = elements
@@ -273,41 +294,81 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.browser = browser  # optional JevBrowserBridge for instant CDP DOM indexing
+        self.stats = {"cdp_fast": 0, "ax": 0, "jev_dom_choice": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
-    def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+    def _found(
+        self,
+        c: dict,
+        via: str,
+        t0: float,
+        score: float,
+        *,
+        override_xy: tuple[int, int] | None = None,
+    ) -> Found:
+        x, y = override_xy if override_xy is not None else (int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2))
+        dom_node = c.get("dom_node")
         return Found(
-            int(c["x"] + c["w"] / 2),
-            int(c["y"] + c["h"] / 2),
+            x,
+            y,
             describe(c),
             via,
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            dom_node=dom_node if isinstance(dom_node, int) else None,
         )
 
-    async def _choose(self, target: str, cands: list[dict]) -> dict | None:
+    async def _verified_xy(self, c: dict, snap) -> tuple[int, int] | None:
+        """If candidate comes from CDP DOM, hit-test & refresh coordinates before clicking."""
+        if self.browser is None or c.get("source") != "cdp_dom":
+            return None
+        dom_node = c.get("dom_node")
+        if not isinstance(dom_node, int):
+            return None
+        expected_guard = snap.guards.get(str(dom_node)) if snap and isinstance(snap.guards, dict) else None
+        try:
+            return await self.browser.verify_and_hit_test(dom_node, expected_guard)
+        except Exception:
+            return None
+
+    async def _choose(self, target: str, cands: list[dict], snap=None) -> dict | None:
         from ..decide.base import Question
+        from .jev_browser import format_jev_option
 
         usable = [c for c in cands if c.get("w", 0) > 0 and c.get("h", 0) > 0][: self.max_choices]
         if not usable:
             return None
         # Reading order, numbered, so "second" and "below X" are answerable.
         usable.sort(key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
-        options = [
-            f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
-            for i, c in enumerate(usable)
-        ]
+        has_dom = any(c.get("source") == "cdp_dom" for c in usable)
+        if has_dom:
+            options = [format_jev_option(i + 1, c) for i, c in enumerate(usable)]
+        else:
+            options = [
+                f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
+                for i, c in enumerate(usable)
+            ]
         options.append("none of these")
         q = Question(
             name="target",
             kind="choice",
-            instructions=f"Elements of the app on screen, in reading order (top to bottom). Which one does the user mean by: {target!r}?",
+            instructions=(
+                "Interactive elements on screen in reading order (top to bottom). "
+                "Use label, role, current value, and checked/selected/expanded state. "
+                f"Which single element does the user mean by: {target!r}?"
+            ),
             options=options,
         )
+        state: dict[str, Any] = {"indexed_action_space": True, "candidate_count": len(usable)}
+        if snap is not None:
+            state["page"] = {"url": snap.url, "title": snap.title, "text": snap.text[:1500]}
         try:
             async with asyncio.timeout(6):
-                answers = await self.chooser.decide([q])
+                if has_dom:
+                    answers = await self.chooser.decide([q], state=state)
+                else:
+                    answers = await self.chooser.decide([q])
         except Exception:
             return None
         a = answers[0] if answers else None
@@ -347,32 +408,68 @@ class Resolver:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
-        """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        """Parallel CDP DOM + AX fast match -> JEV / Gemini Decision-2 indexed choice -> pixel grounder."""
+        from .jev_browser import merge_dom_and_ax
+
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
-        while self.ax_query is not None:
-            # A table can arrive while the client is answering ax.query.
+        snap = None
+
+        # Tier 0: Fast CDP DOM snapshot + AX query in parallel
+        while self.ax_query is not None or self.browser is not None:
             previous = self.elements.latest if self.elements is not None else None
-            seq = self.ring.seq if self.ring is not None else 0  # a frame during the query wakes the retry
-            cands = await self.ax_query()
-            if cands is None:  # client cannot answer AX queries
+            seq = self.ring.seq if self.ring is not None else 0
+            ax_task = self.ax_query() if self.ax_query is not None else None
+            dom_task = self.browser.observe() if self.browser is not None else None
+
+            ax_cands: list[dict] | None = None
+            if ax_task is not None and dom_task is not None:
+                ax_cands, snap = await asyncio.gather(ax_task, dom_task)
+            elif ax_task is not None:
+                ax_cands = await ax_task
+            elif dom_task is not None:
+                snap = await dom_task
+
+            dom_cands = snap.elements if snap is not None else None
+            if ax_cands is None and not dom_cands:
                 break
-            m = match_ax(target, cands)
-            if m:
-                c, s = m
-                self.stats["ax"] += 1
-                return self._found(c, "ax", t0, s)
+            cands = merge_dom_and_ax(dom_cands, ax_cands) if dom_cands else ax_cands
+
+            if cands:
+                m = match_ax(target, cands)
+                if m:
+                    c, s = m
+                    if c.get("source") == "cdp_dom":
+                        xy = await self._verified_xy(c, snap)
+                        self.stats["cdp_fast"] += 1
+                        return self._found(c, "cdp_dom", t0, s, override_xy=xy)
+                    self.stats["ax"] += 1
+                    return self._found(c, "ax", t0, s)
+
+            # If we already have rich CDP DOM candidates and a JEV/Decision chooser, skip slow AX polling
+            # and jump straight to single-pass JEV indexed choice (~35ms) instead of sleeping 1.5s!
+            if dom_cands and self.chooser is not None:
+                break
+            if self.ax_query is None:
+                break
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
+
+        # Tier 1: JEV / Gemini Decision-2 indexed choice over unified DOM + AX table
         if cands and self.chooser is not None:
-            c = await self._choose(target, cands)
+            c = await self._choose(target, cands, snap=snap)
             if c is not None:
+                if c.get("source") == "cdp_dom":
+                    xy = await self._verified_xy(c, snap)
+                    self.stats["jev_dom_choice"] += 1
+                    return self._found(c, "jev+dom", t0, 0.85, override_xy=xy)
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
+
+        # Tier 2: Pixel/ROI vision grounder on newest frame
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:

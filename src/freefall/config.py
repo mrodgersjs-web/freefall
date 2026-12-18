@@ -65,6 +65,7 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_BROWSER_CDP_URL": "browser_cdp_url",
 }
 
 # A config file is a page of settings, not a data file: cap what is read so a
@@ -113,6 +114,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # and sends screen crops to the grounder.
         "live_provider",
         "grounder",
+        "browser_cdp_url",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
         "data_dir",
@@ -297,6 +299,9 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Loopback-only Chrome DevTools Protocol URL for JEV-Ultrafast instant browser DOM indexing
+    # (e.g. "http://127.0.0.1:9222"). Empty disables CDP DOM probing.
+    browser_cdp_url: str = ""
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

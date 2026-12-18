@@ -1470,7 +1470,17 @@ class Session:
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                browser = None
+                if cfg.browser_cdp_url:
+                    try:
+                        from ..live.jev_browser import JevBrowserBridge
+
+                        browser = JevBrowserBridge(cfg.browser_cdp_url)
+                    except Exception:
+                        browser = None
+                resolver = Resolver(
+                    ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring, browser=browser
+                )
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
@@ -1507,6 +1517,10 @@ class Session:
         try:
             await agent.close()
         finally:
+            browser = getattr(getattr(agent, "resolver", None), "browser", None)
+            if browser is not None:
+                with suppress(Exception):
+                    await browser.close()
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.

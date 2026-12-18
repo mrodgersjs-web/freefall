@@ -41,6 +41,8 @@ DECIDERS: dict[str, str] = {
     "typesafe": "jev",
     "nemotron": "nemotron",
     "rig-edge": "rig_edge",
+    "cascade": "cascade",
+    "google-jev": "cascade",
 }
 
 
