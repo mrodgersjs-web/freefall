@@ -28,7 +28,16 @@ async def ask(port, payload):
         writer.close()
 
 
-def test_control_port_needs_the_run_token_and_removes_its_endpoint(tmp_path):
+def test_control_port_needs_the_run_token_and_removes_its_endpoint(tmp_path, monkeypatch):
+    offloaded = []
+    real_to_thread = asyncio.to_thread
+
+    async def tracking_to_thread(func, /, *args, **kwargs):
+        offloaded.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
+
     async def run():
         path = tmp_path / "control-1.json"
         control = await server._start_windows_control(server.Hub(Config()), path)
@@ -42,6 +51,8 @@ def test_control_port_needs_the_run_token_and_removes_its_endpoint(tmp_path):
         assert not path.exists()
 
     asyncio.run(run())
+    # Endpoint write and removal stay off the event loop (#1955).
+    assert len(offloaded) == 2
 
 
 def test_bridge_reads_the_endpoint_or_falls_back(tmp_path):

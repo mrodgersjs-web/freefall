@@ -92,6 +92,13 @@ class RunResult:
     notes: list[str] = field(default_factory=list)
 
 
+async def _run(*args: str, check: bool = False) -> None:
+    proc = await asyncio.create_subprocess_exec(*args)
+    returncode = await proc.wait()
+    if check and returncode:
+        raise subprocess.CalledProcessError(returncode, args)
+
+
 # ------------------------------------------------------------------ audio
 def make_wav(text: str, out: Path) -> Path:
     aiff = out.with_suffix(".aiff")
@@ -234,9 +241,9 @@ class Bench:
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
+        await _run("pkill", "-x", "FixtureApp")
         await asyncio.sleep(0.5)
-        subprocess.run(["open", "-g", "-n", str(self.fixture)], check=True)
+        await _run("open", "-g", "-n", str(self.fixture), check=True)
         for _ in range(40):
             await asyncio.sleep(0.25)
             if (await self.read_label("opened-label")) == "Nothing opened":
@@ -269,7 +276,7 @@ class Bench:
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
         async with AsyncExitStack() as startup:
-            fh = startup.enter_context(log_path.open("w", encoding="utf-8"))
+            fh = startup.enter_context(await asyncio.to_thread(log_path.open, "w", encoding="utf-8"))
             proc = await asyncio.create_subprocess_exec(
                 *self.client_args(client),
                 stdout=fh,
@@ -291,7 +298,8 @@ class Bench:
                         startup.pop_all()  # run_one now owns the client and log
                         return proc, s, fh
                     break
-        if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
+        log = await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")
+        if "no capturable window" in log:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
@@ -643,7 +651,7 @@ async def bench_live(args, cfg: Config) -> int:
         return 2
     out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="freefall-bench-"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    wav = Path(args.wav) if args.wav else make_wav(REQUEST, out_dir / "request.wav")
+    wav = Path(args.wav) if args.wav else await asyncio.to_thread(make_wav, REQUEST, out_dir / "request.wav")
     pcm, rate = read_wav(wav)
     span = voiced_span(pcm, rate)
     print(f"request: {wav} ({len(pcm) / 2 / rate:.2f} s, voiced {span[0]:.2f}-{span[1]:.2f} s)")
@@ -693,7 +701,7 @@ async def bench_live(args, cfg: Config) -> int:
                     break
                 await asyncio.sleep(args.pause)
     finally:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
+        await _run("pkill", "-x", "FixtureApp")
         bench.server.close()
     print()
     print(table(results))
