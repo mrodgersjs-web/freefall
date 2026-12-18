@@ -208,7 +208,7 @@ struct DrawLayerContent: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .background(GeometryReader { g in
                     Color.clear.onAppear { onCardFrame(item.id, g.frame(in: .named("draw")).offsetBy(dx: bounds.minX, dy: bounds.minY)) }
-                        .onChange(of: g.size) { _ in onCardFrame(item.id, g.frame(in: .named("draw")).offsetBy(dx: bounds.minX, dy: bounds.minY)) }
+                        .onChange(of: g.size) { onCardFrame(item.id, g.frame(in: .named("draw")).offsetBy(dx: bounds.minX, dy: bounds.minY)) }
                 })
                 .opacity(item.opacity(at: time))
                 .scaleEffect(reduceMotion ? 1 : 0.96 + 0.04 * k, anchor: .topLeading)
