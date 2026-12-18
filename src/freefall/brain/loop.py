@@ -52,6 +52,7 @@ from ..safety.gate import (
     MODIFIER_KEYS,
     SafetyGate,
     Verdict,
+    has_line_break,
     leaves_field_at,
 )
 from ..safety.acting import acting
@@ -111,12 +112,23 @@ REFUSED_STUCK = "every line was refused"
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+# Pure communication/completion verbs safe to deliver when a complete held
+# reply already arrived before an overlapped step_done verdict (#2033).
+HELD_REPLY_VERBS = frozenset({"answer", "el_answer", "say", "done"})
+HELD_CONTENT_VERBS = frozenset({"answer", "el_answer", "say"})
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open"):
         return True
+    if v == "type":
+        # Plain text stays inside the focused field (#2048); only a control
+        # character that leaves the field (Tab/Escape) or a line break can move focus.
+        text = a.get("text", "")
+        return leaves_field_at(text) >= 0 or has_line_break(text)
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
         # Cmd (a shortcut may open a window) all may move focus.
@@ -505,6 +517,9 @@ class Brain:
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        self._held_stream_done: bool = False
+        self._held_rejected: bool = False
+        self._held_verbs: list[str] = []
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -2050,8 +2065,10 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
+                    self._held_rejected = True
                     continue
                 n_cmds += 1
+                self._held_verbs.append(p.verb)
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 t = ActionTiming(
                     turn=turn,
@@ -2126,6 +2143,8 @@ class Brain:
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+            if not stopped and not guard.missing and not cut:
+                self._held_stream_done = True
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -2594,10 +2613,14 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._held_stream_done = False
+            self._held_rejected = False
+            self._held_verbs = []
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
             turn_task = asyncio.create_task(self._turn(turn))
+            early_verified_p: float | None = None
             if early is not None:
                 try:
                     p = await early
@@ -2605,17 +2628,42 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                if self.killswitch.stopped:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                    turn -= 1  # that planner turn was abandoned before it acted
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    turn -= 1
                     break
-                self._hold.set()
-                self._hold = None
+                if p is not None and p >= self.cfg.early_done_threshold:
+                    held_verbs = set(self._held_verbs)
+                    deliver_held = (
+                        not self.killswitch.stopped
+                        and self._held_stream_done
+                        and not self._held_rejected
+                        and bool(held_verbs)
+                        and held_verbs <= HELD_REPLY_VERBS
+                        and bool(held_verbs & HELD_CONTENT_VERBS)
+                    )
+                    if deliver_held:
+                        # A complete reply with only an answer/question (+ optional done)
+                        # was already parsed while held (#2033): deliver it instead of
+                        # discarding the user's answer or clarification under early_done.
+                        self._hold.set()
+                        self._hold = None
+                        early_verified_p = p
+                    else:
+                        turn_task.cancel()
+                        await asyncio.gather(turn_task, return_exceptions=True)
+                        self._hold = None
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                        turn -= 1  # that planner turn was abandoned before it acted
+                        break
+                else:
+                    self._hold.set()
+                    self._hold = None
             try:
                 n, stopped = await turn_task
             except Exception as exc:
@@ -2691,6 +2739,9 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
+                if early_verified_p is not None and not self._turn_mutated:
+                    result.status, result.summary, result.verified_p = "done", summary, early_verified_p
+                    break
                 acted = self._last_mutating_cmd is not None
                 if (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen
@@ -2743,6 +2794,15 @@ class Brain:
                     )
                     break
                 result.status, result.summary = "done", summary
+                break
+            if early_verified_p is not None:
+                # Held answer-only turn delivered its reply after step_done passed (#2033).
+                result.status, result.verified_p = "done", early_verified_p
+                result.summary = (
+                    self.said[-1]
+                    if self.said
+                    else f"verified complete by step_done (p={early_verified_p:.2f})"
+                )
                 break
             # Let the screen react before the next observation.
             await self._settle()

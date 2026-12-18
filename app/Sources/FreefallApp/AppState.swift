@@ -629,9 +629,11 @@ final class AppState: ObservableObject {
     /// Where the Local (Ollama) model runs, as the brain will read it.
     var localBaseURL: String? { brainBaseURL(vendor: "ollama") }
 
-    /// What the connected brain says its safety checker is
-    /// (`session.created.decider`); nil before it says so.
+    /// What the connected brain says its planner, safety checker and
+    /// speech-to-text are (`session.created`); nil before it says so.
+    @Published var brainReportsProvider: String?
     @Published var brainReportsDecider: String?
+    @Published var brainReportsSTT: String?
 
     /// The safety checker: what the connected brain reported, else what the
     /// brain the app starts will read (environment, then its config file).
@@ -670,10 +672,26 @@ final class AppState: ObservableObject {
         MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
     }
 
+    /// Role-separated recipients (screen/planning vs voice transcription) when
+    /// the connected brain explicitly reported both and covers `recipients` (#2045).
+    func recipientRoles(includeLive: Bool) -> Disclosure.RecipientRoles? {
+        guard let roles = Disclosure.roles(
+            brainProvider: brainReportsProvider,
+            brainDecider: brainReportsDecider,
+            brainSTT: brainReportsSTT,
+            voiceLocal: voiceStaysLocal,
+            liveOn: includeLive,
+            baseURL: { self.brainBaseURL(vendor: $0) }
+        ) else { return nil }
+        let combined = recipients(includeLive: includeLive)
+        return Set(combined).isSubset(of: Set(roles.all)) ? roles : nil
+    }
+
     /// The streaming indicator line, while connected.
     var sendingText: String {
         Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
+                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal,
+                             roles: recipientRoles(includeLive: live))
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
@@ -712,7 +730,7 @@ final class AppState: ObservableObject {
 
     var menuBarTitle: String {
         Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+                                active: menuBarActivity.isActive, roles: recipientRoles(includeLive: live))
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
@@ -786,7 +804,9 @@ final class AppState: ObservableObject {
         session = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
+        brainReportsProvider = nil
         brainReportsDecider = nil
+        brainReportsSTT = nil
         // Nothing is captured or sent before the user accepted the disclosure.
         // The first look is the one exception: it captures nothing, its brain
         // runs the Demo model with no keys on this Mac (OnboardingFlow.firstLookAllowed).
@@ -868,24 +888,36 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
-        // Before the consent (a brain left from the first look), never connect:
-        // connect() would ask for the disclosure, and accepting it would start
-        // a capturing session before the permissions page. Stop the brain; the
-        // first connect after the consent starts it with the chosen model.
+        // Before the first consent (including a brain left from the first look),
+        // never connect: connect() would ask for the disclosure, and accepting it
+        // would start a capturing session before the permissions page.
         if !disclosureAccepted && !firstLook {
             if brainIsRunning() { stopOwnBrain() }
+            guard consent.accepted != nil else { return }
+            // Consent already exists from an earlier setup, and the new provider
+            // adds an unaccepted company (#2050): prompt for the updated
+            // disclosure via connect() so accepting starts the brain in-process
+            // instead of leaving it stopped until relaunch.
+            let added = consent.unaccepted(shownRecipients)
+            if !added.isEmpty {
+                brainNote = "Accept the updated disclosure to use \(Disclosure.list(added))."
+            }
+            connect()
             return
         }
         switch BrainLaunch.settingsChange(brainRunning: brainIsRunning(), sessionOpen: session != nil) {
         case .nothing:
+            // When consent already covers the new setup and we manage a local
+            // brain that was stopped (e.g. after switching providers or saving a
+            // key), bring the brain back up in-process (#2050).
+            if !firstLook, consent.accepted != nil, autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil {
+                connect()
+            }
             return
         case .reconnect:
             connect()  // re-apply the effective mode (Demo = dry run)
         case .restart:
-            DispatchQueue.global().async { [self] in
-                brain.stop()
-                DispatchQueue.main.async { self.connect() }
-            }
+            restartOwnBrain()
         }
     }
 
@@ -894,6 +926,13 @@ final class AppState: ObservableObject {
     /// Stops the brain this app started, off the main thread; replaced in tests.
     lazy var stopOwnBrain: () -> Void = { [unowned self] in
         DispatchQueue.global().async { self.brain.stop() }
+    }
+    /// Stops our brain and reconnects on the main thread; replaced in tests.
+    lazy var restartOwnBrain: () -> Void = { [unowned self] in
+        DispatchQueue.global().async { [self] in
+            brain.stop()
+            DispatchQueue.main.async { self.connect() }
+        }
     }
 
     /// Applies a provider or model change; replaced in tests to count calls.
@@ -995,6 +1034,8 @@ final class AppState: ObservableObject {
             let reportsJobs = created.provider != nil || created.decider != nil
             let stt = created.voice_local == true
                 ? nil : created.stt ?? (reportsJobs ? Disclosure.unknownSpeechSpec : nil)
+            self.brainReportsProvider = created.provider
+            self.brainReportsSTT = created.stt
             self.brainReportsSpecs = [created.provider, created.decider, stt].compactMap { $0 }
             // The brain sends screen, text or audio to a company the user
             // has not accepted (a hand-started brain with a key in its shell,

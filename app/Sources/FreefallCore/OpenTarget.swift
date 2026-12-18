@@ -65,7 +65,18 @@ public enum OpenTarget: Equatable, Sendable {
         if n.hasPrefix("/") || n == "~" || n.hasPrefix("~/") {
             let raw = n.hasPrefix("~") ? home + n.dropFirst() : n
             let path = (raw as NSString).standardizingPath
-            return isFolder(path) ? .folder(path: path) : nil
+            if isFolder(path) { return .folder(path: path) }
+            // Full path to an .app bundle inside the standard app folders (#2051).
+            let parent = (path as NSString).deletingLastPathComponent
+            let base = (path as NSString).lastPathComponent
+            if base.lowercased().hasSuffix(".app"),
+               let dir = appDirectories(home: home).first(where: { $0.lowercased() == parent.lowercased() }) {
+                let want = base.lowercased()
+                if let hit = list(dir).first(where: { $0.lowercased() == want }) {
+                    return .app(path: dir + "/" + hit)
+                }
+            }
+            return nil
         }
         let low = n.lowercased()
         if let sub = folders[low] {

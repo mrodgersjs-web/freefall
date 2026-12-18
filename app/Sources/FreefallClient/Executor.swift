@@ -680,16 +680,48 @@ public final class Executor {
 
     // MARK: - open "name"
 
-    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
-    /// name or bundle id. Replaceable in tests.
+    /// Resolves an `.app` bundle path inside `OpenTarget.appDirectories` via
+    /// LaunchServices / NSWorkspace before falling back to `open_not_found` (#2051).
+    static func resolveAppPathViaLaunchServices(
+        _ name: String,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        bundleID: (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier },
+        urlForBundleID: (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+        isPackage: (String) -> Bool = { NSWorkspace.shared.isFilePackage(atPath: $0) }
+    ) -> OpenTarget? {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty, !n.contains("\0"), n.hasPrefix("/") || n.hasPrefix("~/") else { return nil }
+        let raw = n.hasPrefix("~") ? home + n.dropFirst() : n
+        let path = (raw as NSString).standardizingPath
+        guard path.lowercased().hasSuffix(".app") else { return nil }
+        let parent = (path as NSString).deletingLastPathComponent
+        let allowed = Set(OpenTarget.appDirectories(home: home).map { ($0 as NSString).standardizingPath.lowercased() })
+        guard allowed.contains(parent.lowercased()) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        if let bid = bundleID(url), let lsURL = urlForBundleID(bid) {
+            return .app(path: lsURL.path)
+        }
+        if isPackage(path) {
+            return .app(path: path)
+        }
+        return nil
+    }
+
+    /// Name -> app or folder on this Mac (OpenTarget), else LaunchServices
+    /// for standard app-bundle paths, else a running app by name or bundle id.
+    /// Replaceable in tests.
     public var resolveOpen: (String) -> OpenTarget? = { name in
         let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
         let isFolder: (String) -> Bool = { p in
             var dir: ObjCBool = false
             return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
         }
-        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
+        if let t = OpenTarget.resolve(name, home: home, isFolder: isFolder,
                                       list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
+            return t
+        }
+        if let t = Executor.resolveAppPathViaLaunchServices(name, home: home) {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }

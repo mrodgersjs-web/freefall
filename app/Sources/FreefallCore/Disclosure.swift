@@ -322,23 +322,127 @@ public enum Disclosure {
     /// The line under it, next to the Private mode link.
     public static let privateModeHint = "Private mode sends only the windows of one app you pick."
 
+    /// Separates companies receiving screen/app-text planning from those
+    /// receiving voice transcription only (#2045).
+    public struct RecipientRoles: Equatable, Sendable {
+        public let screen: [String]
+        public let voice: [String]
+
+        public init(screen: [String], voice: [String]) {
+            self.screen = screen
+            self.voice = voice
+        }
+
+        public var all: [String] {
+            var out = screen
+            for name in voice where !out.contains(name) { out.append(name) }
+            return out
+        }
+    }
+
+    /// Classifies the connected brain's reported services into screen/planning
+    /// vs voice transcription. Returns nil when Live is on or when the brain has
+    /// not reported explicit planner and speech-to-text specs (conservative fallback).
+    public static func roles(
+        brainProvider: String?,
+        brainDecider: String?,
+        brainSTT: String?,
+        voiceLocal: Bool,
+        liveOn: Bool,
+        baseURL: (String) -> String? = { _ in nil }
+    ) -> RecipientRoles? {
+        guard !liveOn, let p = brainProvider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
+              let stt = brainSTT?.trimmingCharacters(in: .whitespacesAndNewlines), !stt.isEmpty else {
+            return nil
+        }
+        var screen: [String] = []
+        func addScreen(_ name: String?) { if let name, !screen.contains(name) { screen.append(name) } }
+        addScreen(recipient(spec: p, baseURL: baseURL))
+        addScreen(recipient(spec: brainDecider, baseURL: baseURL))
+        var voice: [String] = []
+        if !voiceLocal, let v = recipient(spec: stt, baseURL: baseURL) {
+            voice.append(v)
+        }
+        return RecipientRoles(screen: screen, voice: voice)
+    }
+
     /// The menu-bar line. While Freefall works on something (a task, push to
-    /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
+    /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google", or "Voice →
+    /// OpenAI" when only speech-to-text leaves the Mac (#2045). While idle
     /// frames stay with the brain on this Mac until you ask: "Shared with
     /// OpenAI when you ask".
-    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true) -> String {
+    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
+                                    roles: RecipientRoles? = nil) -> String {
         let app = targetApp.flatMap { $0.isEmpty ? nil : $0 }
         if capture == .app && app == nil { return "Private: no app picked" }
         if recipients.isEmpty { return "Stays on this Mac" }
+        if let roles {
+            if roles.screen.isEmpty, !roles.voice.isEmpty {
+                return active ? "Voice → \(roles.voice.joined(separator: ", "))"
+                    : "Voice shared with \(list(roles.voice)) when you talk"
+            }
+            if !roles.screen.isEmpty, !roles.voice.isEmpty, roles.screen != roles.voice {
+                guard active else { return "Shared with \(list(recipients)) when you ask" }
+                let subject = capture == .screen ? "Screen" : (app ?? "")
+                return "\(subject) → \(roles.screen.joined(separator: ", ")) · Voice → \(roles.voice.joined(separator: ", "))"
+            }
+        }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
         return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
     }
 
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
-    /// to whom; while idle, that it is shared only when you ask.
+    /// to whom; while idle, that it is shared only when you ask. When `roles`
+    /// separates cloud planning from cloud transcription (#2045), each is stated
+    /// accurately so local planning + cloud transcription does not claim the
+    /// screen is sent.
     public static func indicator(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
-                                 voiceLocal: Bool = false) -> String {
+                                 voiceLocal: Bool = false, roles: RecipientRoles? = nil) -> String {
         let stays = voiceLocal ? voiceStays : ""
+        if let roles, !recipients.isEmpty {
+            if roles.screen.isEmpty, !roles.voice.isEmpty {
+                let voiceWho = list(roles.voice)
+                switch capture {
+                case .screen:
+                    return active
+                        ? "Sending your voice to \(voiceWho) for transcription; your screen and app text stay on this Mac"
+                        : "Voice shared with \(voiceWho) for transcription when you talk; your screen and app text stay on this Mac"
+                case .app:
+                    guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
+                    return active
+                        ? "Private: \(app) stays on this Mac; sending your voice to \(voiceWho) for transcription"
+                        : "Private: \(app) stays on this Mac; voice shared with \(voiceWho) for transcription when you talk"
+                }
+            }
+            if !roles.screen.isEmpty, roles.voice.isEmpty {
+                let screenWho = list(roles.screen)
+                switch capture {
+                case .screen:
+                    return active
+                        ? "Sending your screen and app text to \(screenWho)\(stays)"
+                        : "Shared with \(screenWho) when you ask: your screen and app text\(stays)"
+                case .app:
+                    guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
+                    return active
+                        ? "Private: sending only \(app) to \(screenWho)\(stays)"
+                        : "Private: \(app) only, shared with \(screenWho) when you ask\(stays)"
+                }
+            }
+            if !roles.screen.isEmpty, !roles.voice.isEmpty, roles.screen != roles.voice {
+                let screenWho = list(roles.screen), voiceWho = list(roles.voice)
+                switch capture {
+                case .screen:
+                    return active
+                        ? "Sending your screen and app text to \(screenWho); voice transcription to \(voiceWho)"
+                        : "Shared when you ask: your screen and app text with \(screenWho); voice transcription with \(voiceWho)"
+                case .app:
+                    guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
+                    return active
+                        ? "Private: sending only \(app) to \(screenWho); voice transcription to \(voiceWho)"
+                        : "Private: \(app) shared with \(screenWho) when you ask; voice transcription with \(voiceWho)"
+                }
+            }
+        }
         switch capture {
         case .screen:
             if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
