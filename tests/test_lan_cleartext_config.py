@@ -19,6 +19,8 @@ def test_user_config_allow_cleartext_base_url(tmp_path, monkeypatch):
 
 def test_cwd_config_cannot_enable_cleartext_base_url(tmp_path, monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [tmp_path / "missing.toml", tmp_path / "freefall.toml"])
+    monkeypatch.setattr("freefall.config.CWD_CONFIG", tmp_path / "freefall.toml")
     monkeypatch.chdir(tmp_path)
     (tmp_path / "freefall.toml").write_text("allow_cleartext_base_url = true\n", encoding="utf-8")
     cfg = load_config()
