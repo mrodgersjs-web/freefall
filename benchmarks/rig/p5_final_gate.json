@@ -7,7 +7,7 @@
   "app_codesign_authority": "Freefall Local Signing",
   "app_signed_time": "Dec 17, 2026 at 10:50:07\u202fPM",
   "ws_8765_established": true,
-  "ws_tcp_ms": 1.837,
+  "ws_tcp_ms": 2.801,
   "pytest_passed": 5076,
   "swift_tests_passed": "718/718",
   "soak_success": "10/10",
@@ -50,7 +50,13 @@
   "swift_passed": 718,
   "swift_test": "718/718",
   "ws_listening_127_0_0_1_8765": true,
-  "ws_handshake_ms": 1.091,
-  "ws_latency_ms": 1.128,
-  "live_ws_latency_ms": 1.128
+  "ws_handshake_ms": 0.471,
+  "ws_latency_ms": 1.346,
+  "live_ws_latency_ms": 1.346,
+  "outbound_sends": false,
+  "send_executed": false,
+  "git_push": false,
+  "audit_round": 25,
+  "audited_commit": "d3008ca",
+  "ts_audited": "2026-12-18T06:04:45.387820+00:00"
 }
