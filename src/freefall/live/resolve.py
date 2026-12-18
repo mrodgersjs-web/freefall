@@ -134,6 +134,7 @@ class Found:
     role: str = ""
     dom_node: int | None = None
     handle: Any = None  # normalized NodeHandle when sourced from CDP DOM / browser-harness
+    candidate: dict[str, Any] | None = None  # structural candidate metadata (never typed values)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -287,6 +288,8 @@ class Resolver:
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
         browser=None,
+        selector_memory=None,
+        scope_fn: Callable[[], str] | None = None,
     ):
         self.ax_query = ax_query
         self.elements = elements
@@ -296,11 +299,15 @@ class Resolver:
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
         self.browser = browser  # optional JevBrowserBridge for instant CDP DOM indexing
+        self.selector_memory = selector_memory  # optional JevSelectorMemory Tier-0 LRU cache
+        self.scope_fn = scope_fn
         self._last_prewarm_t: float = -1e9
         self._prewarmed_ax: list[dict] | None = None
         self._prewarmed_ax_t: float = -1e9
         self._prewarm_inflight: bool = False
         self.stats = {
+            "memory_hit": 0,
+            "memory_stale": 0,
             "cdp_fast": 0,
             "ax": 0,
             "jev_dom_choice": 0,
@@ -309,6 +316,42 @@ class Resolver:
             "miss": 0,
             "prewarms": 0,
         }
+
+    def current_scope(self) -> str:
+        """Return the current site domain or app name for Tier-0 selector memory."""
+        snap = getattr(self.browser, "last_snapshot", None) if self.browser is not None else None
+        url = getattr(snap, "url", "") if snap is not None else ""
+        if url:
+            return str(url)
+        if self.scope_fn is not None:
+            try:
+                return str(self.scope_fn() or "")
+            except Exception:
+                return ""
+        return ""
+
+    def record_verified_anchor(self, target: str, found: Found, *, scope: str | None = None) -> Any:
+        """Persist a privacy-safe structural anchor ONLY after a verified click succeeds."""
+        if self.selector_memory is None:
+            return None
+        from .jev_memory import build_anchor_hint
+
+        use_scope = scope if scope is not None else self.current_scope()
+        if not use_scope:
+            return None
+        role, label, hint = build_anchor_hint(found.candidate, handle=found.handle)
+        if not role:
+            role = found.role
+        if not label:
+            # Strip leading role prefix from Found.label ("AXButton 'Submit'" -> "Submit")
+            raw_lbl = found.label
+            if "'" in raw_lbl:
+                parts = raw_lbl.split("'")
+                if len(parts) >= 2 and parts[1].strip():
+                    label = parts[1].strip()
+            else:
+                label = raw_lbl
+        return self.selector_memory.remember(use_scope, target, role=role, label=label, hint=hint)
 
     async def prewarm(self, *, min_interval_s: float = 0.35) -> bool:
         """Speculatively warm CDP DOM + AX snapshots in parallel while the user is still speaking."""
@@ -379,6 +422,7 @@ class Resolver:
             c.get("role", ""),
             dom_node=dom_node if isinstance(dom_node, int) else None,
             handle=handle,
+            candidate={k: c[k] for k in ("role", "title", "label", "placeholder", "id", "source") if k in c},
         )
 
     async def _verified_xy(self, c: dict, snap) -> tuple[int, int] | None:
@@ -470,7 +514,7 @@ class Resolver:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
-        """Parallel CDP DOM + AX fast match -> JEV / Gemini Decision-2 indexed choice -> pixel grounder."""
+        """Tier-0 selector memory -> parallel CDP DOM + AX fast match -> JEV / Gemini Decision-2 -> grounder."""
         from .jev_browser import merge_dom_and_ax
 
         t0 = time.perf_counter()
@@ -478,7 +522,38 @@ class Resolver:
         cands: list[dict] | None = None
         snap = None
 
-        # Tier 0: Fast CDP DOM snapshot + AX query in parallel
+        # Tier 0a: Consult per-site / per-app JEV selector memory BEFORE full CDP/AX lookup (<5ms).
+        if self.selector_memory is not None:
+            scope = self.current_scope()
+            anchor = self.selector_memory.lookup(scope, target) if scope else None
+            if anchor is not None:
+                warm_snap = getattr(self.browser, "last_snapshot", None) if self.browser is not None else None
+                warm_dom = list(warm_snap.elements) if warm_snap is not None and getattr(warm_snap, "elements", None) else []
+                warm_ax: list[dict] = []
+                if self._prewarmed_ax is not None and (time.monotonic() - self._prewarmed_ax_t) <= 0.45:
+                    warm_ax = list(self._prewarmed_ax)
+                elif self.elements is not None and self.elements.latest is not None:
+                    warm_ax = list(self.elements.latest.elements.values())
+                fast_cands = merge_dom_and_ax(warm_dom, warm_ax) if warm_dom else warm_ax
+                if fast_cands:
+                    matched = self.selector_memory.match_candidates(anchor, fast_cands)
+                    if matched is not None:
+                        if matched.get("source") in ("cdp_dom", "browser_harness"):
+                            xy = await self._verified_xy(matched, warm_snap)
+                            if xy is not None:
+                                self.stats["memory_hit"] += 1
+                                return self._found(matched, "jev_memory", t0, 0.99, override_xy=xy, snap=warm_snap)
+                            # Cached DOM node went stale: evict and fall through to fresh CDP/AX lookup.
+                            self.stats["memory_stale"] += 1
+                            self.selector_memory.invalidate(scope, target)
+                        else:
+                            self.stats["memory_hit"] += 1
+                            return self._found(matched, "jev_memory", t0, 0.99)
+                    else:
+                        self.stats["memory_stale"] += 1
+                        self.selector_memory.invalidate(scope, target)
+
+        # Tier 0b: Fast CDP DOM snapshot + AX query in parallel
         while self.ax_query is not None or self.browser is not None:
             previous = self.elements.latest if self.elements is not None else None
             seq = self.ring.seq if self.ring is not None else 0

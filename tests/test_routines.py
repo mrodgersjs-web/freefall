@@ -487,3 +487,134 @@ def test_a_stop_during_the_next_frame_wait_ends_the_replay_as_stopped(tmp_path, 
             assert_stopped(client, ['type #1 "Jev"'])
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------------------ Wave 8: Written Routines (#1896)
+def test_written_routines_crud_placeholders_and_secret_rejection(tmp_path):
+    from freefall.routines import RoutineStore, WrittenRoutineError, build_routine_prompt
+
+    store = RoutineStore(tmp_path / "routines.json")
+    assert store.list() == []
+
+    saved = store.save(
+        "Check my draft",
+        "Read the document for {client} and list missing dates and owners.",
+        mode="review",
+        app="Notes",
+    )
+    assert saved.name == "Check my draft"
+    assert saved.placeholders() == ["client"]
+    assert store.get("  check   MY draft ") == saved
+    assert len(store.list()) == 1
+
+    # Missing placeholder raises WrittenRoutineError; supplied placeholder renders cleanly.
+    with pytest.raises(WrittenRoutineError, match="client"):
+        saved.render({})
+    prompt = build_routine_prompt(saved, {"client": "Acme"})
+    assert "Acme" in prompt and "Notes" in prompt and "Review only" in prompt
+
+    # Secret-looking instructions are rejected and never written to disk.
+    fake_secret = "sk-" + "live" + "1234567890abcd"
+    with pytest.raises(WrittenRoutineError, match="secret"):
+        store.save("Leak", f"Use key {fake_secret} to log in")
+    assert store.get("Leak") is None
+
+    # Update + remove work cleanly.
+    updated = store.save("Check my draft", "Check dates only.", mode="act")
+    assert updated.mode == "act" and len(store.list()) == 1
+    assert store.remove("check my draft") is True
+    assert store.remove("check my draft") is False
+    assert store.list() == []
+
+
+def test_written_routines_cli_save_list_show_run_remove(tmp_path, monkeypatch, capsys):
+    from freefall import config as cfg_mod
+    from freefall.cli import main
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(f'data_dir = "{tmp_path}"\n', encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "CONFIG_PATHS", [cfg_file])
+
+    assert main(["routines", "--config", str(cfg_file), "--json", "save", "Morning Triage", "Check unread items", "--mode", "review", "--app", "Mail"]) == 0
+    out_save = json.loads(capsys.readouterr().out)
+    assert out_save["ok"] is True and out_save["routine"]["name"] == "Morning Triage"
+
+    assert main(["routines", "--config", str(cfg_file), "--json", "list"]) == 0
+    out_list = json.loads(capsys.readouterr().out)
+    assert len(out_list["routines"]) == 1 and out_list["routines"][0]["app"] == "Mail"
+
+    assert main(["routines", "--config", str(cfg_file), "--json", "show", "morning triage"]) == 0
+    assert json.loads(capsys.readouterr().out)["routine"]["instructions"] == "Check unread items"
+
+    assert main(["routines", "--config", str(cfg_file), "--json", "run", "morning triage"]) == 0
+    out_run = json.loads(capsys.readouterr().out)
+    assert out_run["ok"] is True and "Check unread items" in out_run["prompt"]
+
+    assert main(["routines", "--config", str(cfg_file), "--json", "remove", "morning triage"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert main(["routines", "--config", str(cfg_file), "--json", "show", "morning triage"]) == 1
+    capsys.readouterr()
+
+
+def test_written_routines_live_voice_exact_trigger_and_non_trigger(tmp_path):
+    from types import SimpleNamespace
+
+    from freefall.clock import SessionClock
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.resolve import Resolver
+    from freefall.routines import RoutineStore
+
+    store = RoutineStore(tmp_path / "routines.json")
+    store.save("Check my draft", "List missing dates and owners.", mode="review")
+    store.save("Client check", "Review {client} invoice for discrepancies.", mode="review")
+
+    started: list[tuple[str, str | None, bool]] = []
+    emitted: list[tuple[str, dict]] = []
+
+    class _VoiceSession:
+        clock = SessionClock()
+        ring = SimpleNamespace(newest=lambda: None)
+
+        async def start(self, text: str, mode: str | None = None, user: bool = True):
+            started.append((text, mode, user))
+            return {"task_id": len(started), "state": "active"}
+
+        async def emit(self, event: str, **kwargs):
+            emitted.append((event, kwargs))
+
+    class _VoiceBackend:
+        name = "fake:live"
+        model = "fake"
+        full_duplex = False
+
+    async def go():
+        agent = LiveAgent(
+            _VoiceSession(),
+            _VoiceBackend(),
+            Resolver(None, None, lambda: None),
+            decider=None,
+            routine_store=store,
+        )
+        # Unrelated speech mentioning a word must NOT trigger any routine.
+        await agent._on_event(LiveEvent("transcript_in", text="Can you help me check my draft later today?", final=True))
+        assert started == []
+
+        # Partial transcript must NOT trigger prematurely.
+        await agent._on_event(LiveEvent("transcript_in", text="run check my draft", final=False))
+        assert started == []
+
+        # Exact voice trigger ("Run Check my draft.") fires immediately in Guide (review) mode.
+        await agent._on_event(LiveEvent("transcript_in", text="Run Check my draft.", final=True))
+        assert len(started) == 1
+        assert "List missing dates and owners." in started[0][0]
+        assert started[0][1] == "guide" and started[0][2] is True
+        assert agent.triggered_routines == ["Check my draft"]
+
+        # Exact voice trigger with single-slot binding ("run client check for Acme").
+        await agent._on_event(LiveEvent("transcript_in", text="run client check for Acme!", final=True))
+        assert len(started) == 2
+        assert "Review Acme invoice for discrepancies." in started[1][0]
+        assert agent.triggered_routines == ["Check my draft", "Client check"]
+
+    asyncio.run(go())

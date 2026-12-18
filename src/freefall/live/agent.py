@@ -29,6 +29,7 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
+from ..routines import RoutineStore, WrittenRoutine, build_routine_prompt
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .jev_browser import JevDirectAction
@@ -273,6 +274,7 @@ class LiveAgent:
         speak: bool = False,
         visual_decider=None,
         prewarm_interval_s: float = 0.35,
+        routine_store: RoutineStore | None = None,
     ):
         self.s = session
         self.backend = backend
@@ -280,6 +282,7 @@ class LiveAgent:
         self.decider = decider
         self.visual_decider = visual_decider
         self.prewarm_interval_s = max(0.0, float(prewarm_interval_s))
+        self.routine_store = routine_store
         self.crop_below = crop_below
         self.keepalive_s = keepalive_s
         # Frame pacing (LiveKit-style): the backend's max fps while the user
@@ -327,9 +330,11 @@ class LiveAgent:
         self._last_dom_handle: Any = None
         self._resolved_direct_action: JevDirectAction | None = None
         self._resolved_next_dom: Any = None
+        self._resolved_click_target: tuple[str, Found] | None = None
         self._prewarm_task: asyncio.Task | None = None
         self._last_prewarm_t: float = -1e9
         self._in_user_turn: bool = False
+        self.triggered_routines: list[str] = []
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -556,6 +561,8 @@ class LiveAgent:
                 self._in_user_turn = False
                 if self.duplex and is_stop(ev.text):
                     await self._spoken_stop()
+                elif not self.heard_stop and not is_stop(ev.text):
+                    await self._maybe_trigger_written_routine(ev.text)
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -591,6 +598,46 @@ class LiveAgent:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+
+    async def trigger_routine(
+        self, routine: WrittenRoutine | str, values: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Run a saved written routine through the session planner/Guide loop."""
+        store = self.routine_store
+        if isinstance(routine, str):
+            if store is None:
+                return {"ok": False, "error": "no routine store configured"}
+            found = store.get(routine)
+            if found is None:
+                return {"ok": False, "error": f"unknown routine {routine!r}"}
+            routine = found
+        prompt = build_routine_prompt(routine, values)
+        mode = "guide" if routine.mode == "review" else None
+        try:
+            t = await self.s.start(prompt, mode=mode, user=True)
+        except TypeError:
+            t = await self.s.start(prompt, user=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        self.triggered_routines.append(routine.name)
+        self.trace.append({"t": round(self.s.clock.now(), 3), "routine_triggered": routine.name, "mode": routine.mode})
+        await self.s.emit("say", text=f"Running routine: {routine.name}")
+        return {"ok": True, "routine": routine.name, "mode": routine.mode, "task": t}
+
+    async def _maybe_trigger_written_routine(self, transcript: str) -> bool:
+        """Trigger a saved written routine when final Live speech matches its exact name."""
+        if self.routine_store is None:
+            return False
+        hit = self.routine_store.match_voice(transcript)
+        if hit is None:
+            return False
+        routine, values = hit
+        try:
+            res = await self.trigger_routine(routine, values)
+        except Exception as exc:
+            self.metrics.errors.append(f"routine:{exc}"[:200])
+            return False
+        return bool(res.get("ok"))
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
@@ -768,6 +815,7 @@ class LiveAgent:
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
         matched_found: Found | None = None
+        matched_desc: str | None = None
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -782,6 +830,7 @@ class LiveAgent:
                     if f is None:
                         return None, f"could not find {desc!r} on screen", None, None
                     self._ref(f)
+                    matched_desc = desc
                 else:
                     f = self.refs.get(m.group(3))
                     if f is None:
@@ -796,6 +845,8 @@ class LiveAgent:
             return None, f"bad line {line!r}: {p.reason}", None, None
         if p is None:
             return None, f"not a command: {line!r}", None, None
+        if p.verb in ("click", "double") and matched_desc and matched_found is not None:
+            self._resolved_click_target = (matched_desc, matched_found)
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -876,12 +927,15 @@ class LiveAgent:
                 for line in batch:
                     self._resolved_direct_action = None
                     self._resolved_next_dom = self._last_dom_handle
+                    self._resolved_click_target = None
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     direct = self._resolved_direct_action
                     next_dom = self._resolved_next_dom
+                    click_target = self._resolved_click_target
                     self._resolved_direct_action = None
+                    self._resolved_click_target = None
                     had_attr = hasattr(self.s, "_pending_jev_action")
                     prev_pending = getattr(self.s, "_pending_jev_action", None)
                     if direct is not None:
@@ -908,6 +962,11 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    if click_target is not None:
+                        phrase, found_hit = click_target
+                        record_fn = getattr(self.resolver, "record_verified_anchor", None)
+                        if callable(record_fn):
+                            record_fn(phrase, found_hit)
                     self._last_dom_handle = next_dom
         return {"ok": True, "done": done}
 

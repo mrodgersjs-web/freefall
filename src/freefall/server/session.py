@@ -1512,10 +1512,32 @@ class Session:
                         browser = JevBrowserBridge(cfg.browser_cdp_url)
                     except Exception:
                         browser = None
+                from pathlib import Path
+
+                from ..live.jev_memory import JevSelectorMemory
+                from ..routines import RoutineStore
+
+                sel_mem = JevSelectorMemory(path=Path(cfg.data_dir).expanduser() / "jev_selectors.json")
                 resolver = Resolver(
-                    ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring, browser=browser
+                    ax,
+                    grounder,
+                    self.ring.newest,
+                    chooser=decider,
+                    elements=elements,
+                    ring=self.ring,
+                    browser=browser,
+                    selector_memory=sel_mem,
+                    scope_fn=lambda: self.target_app or str(self.client_state.get("frontmost_app") or ""),
                 )
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak, visual_decider=visual_decider)
+                agent = LiveAgent(
+                    self,
+                    backend,
+                    resolver,
+                    decider,
+                    speak=speak,
+                    visual_decider=visual_decider,
+                    routine_store=RoutineStore.in_data_dir(cfg.data_dir),
+                )
                 await agent.start()
                 break
             except Exception as exc:

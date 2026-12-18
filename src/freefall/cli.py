@@ -1596,6 +1596,36 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    rt = sub.add_parser("routines", help="written plain-English routines stored locally (~/.freefall/routines.json)")
+    rt.add_argument("--config", help="TOML config path")
+    rt.add_argument("--json", action="store_true", help="output JSON")
+    rsub = rt.add_subparsers(dest="routines_cmd")
+    rsub.add_parser("list", help="list saved written routines (default)")
+    for verb in ("save", "add"):
+        rs = rsub.add_parser(verb, help='save a routine: freefall routines save "Check draft" "List missing dates"')
+        rs.add_argument("name")
+        rs.add_argument("instructions")
+        rs.add_argument("--mode", choices=["review", "act"], default="review", help="review (Guide) or act (default: review)")
+        rs.add_argument("--app", default="", help="optional target app name")
+    rshow = rsub.add_parser("show", help="show one saved routine")
+    rshow.add_argument("name")
+    rrm = rsub.add_parser("remove", help="delete a saved routine")
+    rrm.add_argument("name")
+    rrun = rsub.add_parser("run", help="run a saved routine by exact name")
+    rrun.add_argument("name")
+    rrun.add_argument("--var", action="append", default=[], help="placeholder value NAME=VALUE (repeatable)")
+    rrun.add_argument("--dry-run", action="store_true", help="plan only, no live input")
+    rrun.add_argument("--live", action="store_true", help="allow real input for act routines")
+    rrun.add_argument("--provider", help="override planner provider spec")
+    rrun.add_argument("--decider", help="override decider spec")
+    rrun.add_argument("--max-turns", type=int, help="override max turns")
+    rrun.add_argument("--quiet", action="store_true")
+    rrun.add_argument("--no-tap", action="store_true")
+    rrun.add_argument("--no-confirm", action="store_true")
+    rrun.add_argument("--voice", action="store_true")
+    rrun.add_argument("--voice-file", help="unused; kept for cmd_run compatibility")
+    rt.set_defaults(func=cmd_routines)
     return p
 
 
@@ -1667,6 +1697,84 @@ def cmd_notes(args) -> int:
                     print("note: app_notes is off in the config, so these are not sent to the model")
     except AppNotesError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_routines(args) -> int:
+    from .routines import RoutineStore, WrittenRoutineError, build_routine_prompt, parse_var_pairs
+
+    cfg = _config_from_args(args)
+    store = RoutineStore.in_data_dir(cfg.data_dir)
+    as_json = bool(getattr(args, "json", False))
+    subcmd = getattr(args, "routines_cmd", None) or "list"
+    try:
+        if subcmd in ("save", "add"):
+            routine = store.save(args.name, args.instructions, mode=args.mode, app=args.app)
+            if as_json:
+                print(json.dumps({"ok": True, "routine": routine.to_dict(), "path": str(store.path)}))
+            else:
+                print(f"saved routine {routine.name!r} (mode={routine.mode}) -> {store.path}")
+            return 0
+        if subcmd == "show":
+            routine = store.get(args.name)
+            if routine is None:
+                if as_json:
+                    print(json.dumps({"ok": False, "error": f"routine not found: {args.name}"}))
+                else:
+                    print(f"routine not found: {args.name}", file=sys.stderr)
+                return 1
+            if as_json:
+                print(json.dumps({"ok": True, "routine": routine.to_dict()}))
+            else:
+                print(f"{routine.name} (mode={routine.mode}" + (f", app={routine.app}" if routine.app else "") + ")")
+                print(routine.instructions)
+            return 0
+        if subcmd == "remove":
+            removed = store.remove(args.name)
+            if not removed:
+                if as_json:
+                    print(json.dumps({"ok": False, "error": f"routine not found: {args.name}"}))
+                else:
+                    print(f"routine not found: {args.name}", file=sys.stderr)
+                return 1
+            if as_json:
+                print(json.dumps({"ok": True, "removed": args.name}))
+            else:
+                print(f"removed routine {args.name!r}")
+            return 0
+        if subcmd == "run":
+            routine = store.get(args.name)
+            if routine is None:
+                if as_json:
+                    print(json.dumps({"ok": False, "error": f"routine not found: {args.name}"}))
+                else:
+                    print(f"routine not found: {args.name}", file=sys.stderr)
+                return 1
+            values = parse_var_pairs(getattr(args, "var", None))
+            prompt = build_routine_prompt(routine, values)
+            if as_json:
+                print(json.dumps({"ok": True, "routine": routine.to_dict(), "prompt": prompt}))
+                return 0
+            args.text = prompt
+            if routine.mode == "review" and not getattr(args, "live", False):
+                args.dry_run = True
+            return cmd_run(args)
+        # default: list
+        items = store.list()
+        if as_json:
+            print(json.dumps({"ok": True, "routines": [r.to_dict() for r in items], "path": str(store.path)}))
+        elif not items:
+            print('no saved routines yet: freefall routines save "<name>" "<instructions>"')
+        else:
+            for r in items:
+                extra = f" app={r.app}" if r.app else ""
+                print(f"- {r.name} [{r.mode}{extra}]: {r.instructions[:90]}")
+        return 0
+    except WrittenRoutineError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
 
