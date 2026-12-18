@@ -272,6 +272,12 @@ class Session:
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
+        from ..tasks.workers import BackgroundWorkerPool
+
+        self.workers = BackgroundWorkerPool(
+            on_complete=self._on_worker_complete,
+            foreground_tab_fn=self._active_browser_tab_id,
+        )
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -1747,11 +1753,86 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    def _active_browser_tab_id(self) -> str | None:
+        b = getattr(self, "_browser", None)
+        tab = getattr(b, "active_tab", None) if b is not None else None
+        return getattr(tab, "target_id", None) if tab is not None else None
+
+    async def delegate_background(
+        self,
+        text: str,
+        *,
+        isolation: str = "auto",
+        target_app: str | None = None,
+        max_steps: int = 20,
+        timeout_s: float = 180.0,
+        runner=None,
+    ) -> dict:
+        """Launch a non-interfering background worker in an isolated CDP tab or Private-mode app."""
+        clean = (text or "").strip()
+        if not clean:
+            raise ValueError("delegate needs text")
+        t = self.tasks.add(clean, activate=False)
+        rec = await self.workers.delegate(
+            clean,
+            task_id=t.id,
+            isolation=isolation,
+            target_app=target_app,
+            max_steps=max_steps,
+            timeout_s=timeout_s,
+            runner=runner,
+        )
+        await self.publish_tasks()
+        await self.emit("worker.started", **rec.as_dict())
+        return {
+            "task_id": t.id,
+            "worker_id": rec.worker_id,
+            "state": rec.status,
+            "isolation": rec.isolation,
+            "tab_id": rec.tab_id,
+            "target_app": rec.target_app,
+            "max_steps": rec.max_steps,
+        }
+
+    async def cancel_worker(self, worker_or_task_id: str | int) -> bool:
+        if str(worker_or_task_id).strip().lower() == "all":
+            return (await self.workers.cancel_all()) > 0
+        return await self.workers.cancel(worker_or_task_id)
+
+    async def _on_worker_complete(self, rec) -> None:
+        from ..tasks.workers import format_completion_notice
+
+        notice = format_completion_notice(rec)
+        if rec.task_id is not None:
+            try:
+                if self.tasks.get(rec.task_id) is not None:
+                    self.tasks.add_note(notice, rec.task_id)
+                    self.tasks.done(rec.task_id)
+            except Exception:
+                pass
+        try:
+            await self.publish_tasks()
+        except Exception:
+            pass
+        try:
+            await self.emit("worker.completed", notice=notice, **rec.as_dict())
+        except Exception:
+            pass
+        live = getattr(self, "live", None)
+        if live is not None:
+            notify = getattr(live, "notify_worker_complete", None)
+            if callable(notify):
+                try:
+                    await notify(rec, notice=notice)
+                except Exception:
+                    pass
+
     async def close(self):
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)
+            cleanup.push_async_callback(self.workers.cancel_all)
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)

@@ -109,12 +109,17 @@ TOOLS = [
     ),
     ToolSpec(
         "task",
-        "Task list and delegation. op: delegate (planner runs a long job in the background), add, status, stop.",
+        "Task list and delegation. op: delegate (background parallel worker or planner), add, status, stop.",
         {
             "type": "object",
             "properties": {
                 "op": {"type": "string", "enum": ["delegate", "add", "status", "stop"]},
                 "text": {"type": "string"},
+                "background": {"type": "boolean", "description": "Run concurrently in an isolated CDP tab or Private-mode app without moving the foreground cursor."},
+                "isolation": {"type": "string", "enum": ["auto", "cdp_tab", "private_app"]},
+                "target_app": {"type": "string", "description": "App name for Private-mode background delegation."},
+                "max_steps": {"type": "integer", "description": "Per-task step budget for background delegation."},
+                "worker_id": {"type": "string", "description": "Specific background worker id to inspect or stop."},
             },
             "required": ["op"],
         },
@@ -309,6 +314,7 @@ class LiveAgent:
         visual_decider=None,
         prewarm_interval_s: float = 0.35,
         routine_store: RoutineStore | None = None,
+        background_workers=None,
     ):
         self.s = session
         self.backend = backend
@@ -317,6 +323,8 @@ class LiveAgent:
         self.visual_decider = visual_decider
         self.prewarm_interval_s = max(0.0, float(prewarm_interval_s))
         self.routine_store = routine_store
+        self.background_workers = background_workers
+        self.worker_notices: list[str] = []
         self.crop_below = crop_below
         self.keepalive_s = keepalive_s
         # Frame pacing (LiveKit-style): the backend's max fps while the user
@@ -1318,11 +1326,80 @@ class LiveAgent:
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
 
-    async def tool_task(self, op: str = "status", text: str = "") -> dict:
+    async def notify_worker_complete(self, rec, *, notice: str | None = None) -> None:
+        """Emit concise HUD + voice/text completion notification for an isolated background worker."""
+        from ..tasks.workers import format_completion_notice
+
+        msg = notice or format_completion_notice(rec)
+        self.worker_notices.append(msg)
+        self.trace.append({"t": round(self.s.clock.now(), 3), "worker_complete": rec.worker_id, "notice": msg})
+        await self.s.emit("live.worker.notice", worker_id=rec.worker_id, task_id=rec.task_id, status=rec.status, text=msg)
+        if getattr(self.backend, "text_turns", True):
+            try:
+                await self.backend.send_text(f"[Freefall note] {msg}"[:300])
+            except Exception:
+                pass
+        else:
+            await self.s.emit("say", text=msg[:220])
+
+    async def tool_task(
+        self,
+        op: str = "status",
+        text: str = "",
+        *,
+        background: bool = False,
+        isolation: str = "auto",
+        target_app: str | None = None,
+        max_steps: int = 20,
+        worker_id: str | None = None,
+    ) -> dict:
         s = self.s
+        pool = self.background_workers or getattr(s, "workers", None)
         if op == "delegate":
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
+            use_bg = (
+                bool(background)
+                or isolation in ("cdp_tab", "private_app")
+                or bool(target_app)
+                or self.background_workers is not None
+            )
+            if use_bg:
+                try:
+                    if hasattr(s, "delegate_background") and self.background_workers is None:
+                        info = await s.delegate_background(
+                            text,
+                            isolation=isolation,
+                            target_app=target_app,
+                            max_steps=max_steps,
+                        )
+                        return {
+                            "ok": True,
+                            "background": True,
+                            **info,
+                            "note": "running in isolated background worker; you can keep working",
+                        }
+                    if pool is not None:
+                        rec = await pool.delegate(
+                            text,
+                            isolation=isolation,
+                            target_app=target_app,
+                            max_steps=max_steps,
+                        )
+                        return {
+                            "ok": True,
+                            "background": True,
+                            "worker_id": rec.worker_id,
+                            "task_id": rec.task_id,
+                            "state": rec.status,
+                            "isolation": rec.isolation,
+                            "tab_id": rec.tab_id,
+                            "target_app": rec.target_app,
+                            "max_steps": rec.max_steps,
+                            "note": "running in isolated background worker; you can keep working",
+                        }
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
             try:
                 # The live model wrote this text: never a user task for memory.
                 t = await s.start(text, user=False)
@@ -1342,9 +1419,20 @@ class LiveAgent:
             await s.publish_tasks()
             return {"ok": True, "task_id": t.id}
         if op == "stop":
+            target_wid = worker_id or (text.strip() if text.strip().startswith("bg-") else None)
+            if target_wid and pool is not None:
+                cancelled = await pool.cancel(target_wid)
+                return {"ok": cancelled, "worker_id": target_wid, "cancelled": cancelled}
             await s.stop()
+            if pool is not None and pool.active_count() > 0:
+                await pool.cancel_all()
             return {"ok": True}
-        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
+        out: dict[str, Any] = {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
+        if pool is not None:
+            workers = pool.status(worker_id) if worker_id else pool.status()
+            if workers:
+                out["workers"] = workers
+        return out
 
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job

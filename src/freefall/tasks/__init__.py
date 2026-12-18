@@ -159,3 +159,26 @@ class TaskStore:
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")
         return "\n".join(f"#{task_id} [{status}] {title}" for task_id, title, status in rows) or "none"
+
+
+from .workers import (  # noqa: E402
+    BackgroundWorkerPool,
+    CursorHijackError,
+    StepBudgetExceeded,
+    WorkerBudget,
+    WorkerContext,
+    WorkerRecord,
+    format_completion_notice,
+)
+
+__all__ = [
+    "Task",
+    "TaskStore",
+    "BackgroundWorkerPool",
+    "CursorHijackError",
+    "StepBudgetExceeded",
+    "WorkerBudget",
+    "WorkerContext",
+    "WorkerRecord",
+    "format_completion_notice",
+]
