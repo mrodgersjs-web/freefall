@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import FreefallClient
@@ -137,5 +138,160 @@ import FreefallCore
         for type in [NSEvent.EventType.keyUp, .leftMouseUp, .rightMouseDown, .otherMouseUp, .flagsChanged] {
             #expect(OverlayPanel.dropsInjected(type, key))
         }
+    }
+
+    // MARK: "Show the buddy" off still shows confirmations
+
+    @MainActor
+    private func placeTip(_ model: BuddyModel, at point: CGPoint) {
+        model.followPointer = false
+        model.fly(to: point)
+        model.advance(pointer: point, now: BuddyModel.now + 5)
+    }
+
+    @MainActor
+    private func offscreenOverlay(model: BuddyModel, origin: CGPoint, size: CGSize) -> (OverlayPanel, NSHostingView<OverlayRootView>) {
+        let panel = OverlayPanel(frame: CGRect(origin: origin, size: size), displayID: 1)
+        let host = NSHostingView(rootView: OverlayRootView(model: model, origin: origin, size: size))
+        host.frame = CGRect(origin: .zero, size: size)
+        panel.contentView = host
+        return (panel, host)
+    }
+
+    @MainActor
+    private func settle(_ views: [NSView], until ready: () -> Bool) async -> Bool {
+        for _ in 0..<100 {
+            views.forEach { $0.layoutSubtreeIfNeeded() }
+            if ready() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return ready()
+    }
+
+    @MainActor
+    @Test func confirmPillShowsAndReportsFrameWhenBuddyIsHidden() async throws {
+        _ = NSApplication.shared
+        let (m, b) = model()
+        m.answerConfirm(false)  // start with no pending confirmation
+        m.visible = false
+        m.set(state: .working, text: "Working")
+        placeTip(m, at: CGPoint(x: 500, y: 400))
+
+        let (panel, host) = offscreenOverlay(model: m, origin: .zero, size: CGSize(width: 1440, height: 900))
+        defer { panel.orderOut(nil) }
+
+        // Buddy hidden and no confirm: label pill stays unmounted and pillRect stays nil.
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(m.pillRect == nil)
+
+        // Pending confirmation mounts ConfirmPill even while "Show the buddy" is off.
+        m.requestConfirm(id: "c2", summary: "Quit Safari", countdown: 10)
+        #expect(await settle([host]) { m.pillRect != nil })
+        let rect = try #require(m.pillRect)
+        #expect(rect.width > 50 && rect.height >= 30)
+        let expectedCenter = CGPoint(
+            x: 500 + Theme.Buddy.tipToCenter.width,
+            y: 400 + Theme.Buddy.tipToCenter.height + Theme.Buddy.pillGap + 15
+        )
+        #expect(abs(rect.midX - expectedCenter.x) < 10 && abs(rect.midY - expectedCenter.y) < 10)
+
+        // Approving transitions state to .working ("Working"), yet LabelPill stays hidden and pillRect clears.
+        b.t = 105
+        m.answerConfirm(true, source: .click)
+        #expect(m.confirm == nil && m.state == .working)
+        #expect(await settle([host]) { m.pillRect == nil })
+
+        // Cancelling a confirmation while hidden also unmounts ConfirmPill and clears pillRect.
+        m.requestConfirm(id: "c3", summary: "Close window", countdown: 10)
+        #expect(await settle([host]) { m.pillRect != nil })
+        m.answerConfirm(false)
+        #expect(m.confirm == nil)
+        #expect(await settle([host]) { m.pillRect == nil })
+
+        // Turning "Show the buddy" off mid-confirmation keeps ConfirmPill up until answered.
+        m.visible = true
+        m.requestConfirm(id: "c3b", summary: "Quit Safari", countdown: 10)
+        #expect(await settle([host]) { m.pillRect != nil })
+        m.visible = false
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(m.pillRect != nil)
+        m.answerConfirm(false)
+        #expect(await settle([host]) { m.pillRect == nil })
+    }
+
+    @MainActor
+    @Test func confirmPillOnSecondDisplayReportsGlobalFrameWhenBuddyIsHidden() async throws {
+        _ = NSApplication.shared
+        let m = BuddyModel()
+        m.visible = false
+        placeTip(m, at: CGPoint(x: 2000, y: 400))
+
+        let (panel1, host1) = offscreenOverlay(model: m, origin: .zero, size: CGSize(width: 1440, height: 900))
+        let (panel2, host2) = offscreenOverlay(model: m, origin: CGPoint(x: 1440, y: 0), size: CGSize(width: 1440, height: 900))
+        defer {
+            panel1.orderOut(nil)
+            panel2.orderOut(nil)
+        }
+
+        m.requestConfirm(id: "c4", summary: "Delete file", countdown: 10)
+        #expect(await settle([host1, host2]) { m.pillRect != nil })
+        let rect = try #require(m.pillRect)
+        #expect(rect.minX >= 1440 && rect.width > 50 && rect.height >= 30)
+        #expect(abs(rect.midX - (2000 + Theme.Buddy.tipToCenter.width)) < 10)
+
+        m.answerConfirm(false)
+        #expect(await settle([host1, host2]) { m.pillRect == nil })
+    }
+
+    @MainActor
+    @Test func hiddenBuddyConfirmationEnablesMouseEventsOverPillAndRestoresClickThrough() async throws {
+        _ = NSApplication.shared
+        let m = BuddyModel()
+        m.visible = false
+        m.set(state: .working, text: "Working")
+        placeTip(m, at: CGPoint(x: 500, y: 400))
+
+        let controller = OverlayController(model: m)
+        let (panel, host) = offscreenOverlay(model: m, origin: .zero, size: CGSize(width: 1440, height: 900))
+        controller.panels = [panel]
+        defer {
+            OwnWindows.setTakingClicks([])
+            panel.orderOut(nil)
+        }
+
+        // Hidden without a confirmation: panel stays click-through.
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        controller.step(pointer: CGPoint(x: 513, y: 450))
+        #expect(m.pillRect == nil)
+        #expect(panel.ignoresMouseEvents)
+        #expect(OwnWindows.snapshot().takingClicks.isEmpty)
+
+        // Pending confirmation: click-through outside the pill, interactive over it.
+        m.requestConfirm(id: "c5", summary: "Press Send", countdown: 10)
+        #expect(await settle([host]) { m.pillRect != nil })
+        let rect = try #require(m.pillRect)
+        controller.step(pointer: CGPoint(x: 10, y: 10))
+        #expect(panel.ignoresMouseEvents)
+        #expect(!OwnWindows.snapshot().takingClicks.isEmpty)
+
+        let overPill = CGPoint(x: rect.midX, y: rect.midY)
+        controller.step(pointer: overPill)
+        #expect(!panel.ignoresMouseEvents)
+
+        // Dismissed while buddy stays hidden: pill clears and panel returns to click-through.
+        m.answerConfirm(false)
+        #expect(await settle([host]) { m.pillRect == nil })
+        controller.step(pointer: overPill)
+        #expect(panel.ignoresMouseEvents)
+        #expect(OwnWindows.snapshot().takingClicks.isEmpty)
     }
 }

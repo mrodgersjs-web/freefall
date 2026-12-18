@@ -9,9 +9,13 @@ import SwiftUI
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
 
-    init(screen: NSScreen, displayID: CGDirectDisplayID) {
+    convenience init(screen: NSScreen, displayID: CGDirectDisplayID) {
+        self.init(frame: screen.frame, displayID: displayID)
+    }
+
+    init(frame: CGRect, displayID: CGDirectDisplayID) {
         self.displayID = displayID
-        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
         isOpaque = false
         backgroundColor = .clear
@@ -22,7 +26,7 @@ final class OverlayPanel: NSPanel {
         becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         sharingType = .none
-        setFrame(screen.frame, display: false)
+        setFrame(frame, display: false)
     }
     /// Drive mode lets clicks through this window only while it ignores mouse events.
     override var ignoresMouseEvents: Bool {
@@ -109,7 +113,10 @@ struct OverlayRootView: View {
                         .position(x: x, y: center.y)
                         .allowsHitTesting(false)
                 }
+            }
+            if onThisScreen && (model.visible || model.confirm != nil) {
                 // Pill: centred on the body centre, its centre 22 pt + half height below it.
+                // Confirmations still show when "Show the buddy" is off.
                 PillContent(model: model, time: pose.time)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
@@ -121,7 +128,7 @@ struct OverlayRootView: View {
         .coordinateSpace(name: "overlay")
         .frame(width: size.width, height: size.height)
         .onPreferenceChange(PillFrameKey.self) { r in
-            model.pillRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
+            model.pillRect = (r.isNull || r.isEmpty) ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
         }
         .accessibilityHidden(model.confirm == nil)
     }
@@ -199,7 +206,7 @@ struct InkLayer: View {
     }
 }
 
-/// Confirmation pill when a confirm is pending, else the label pill.
+/// Confirmation pill when a confirm is pending, else the label pill (when the buddy is visible).
 struct PillContent: View {
     @ObservedObject var model: BuddyModel
     let time: Double
@@ -209,7 +216,7 @@ struct PillContent: View {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
                             onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
-            } else if model.state != .idle && !model.labelText.isEmpty {
+            } else if model.visible && model.state != .idle && !model.labelText.isEmpty {
                 LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
             }
         }
@@ -285,8 +292,7 @@ public final class OverlayController {
         }
     }
 
-    func step() {
-        let pointer = Displays.pointer
+    func step(pointer: CGPoint = Displays.pointer) {
         model.advance(pointer: pointer)
         drawing.step(pointer: pointer, now: model.pose.time)
         // Clicks pass through except over a pill.
