@@ -1,0 +1,52 @@
+{
+  "ts": "2026-12-18T03:26:15.398512+00:00",
+  "phase": "P4_CONTEXT_SPEED",
+  "type": "p4_50step_context_vision_soak",
+  "provider": "ollama:looped-qwen38-flash-next-t3",
+  "speculative_warm_ms": 2414.2,
+  "steps_executed_live": 50,
+  "baseline": {
+    "vision_tokens_per_step": 1196.0,
+    "context_tokens_per_step": 698.2,
+    "server_prompt_tokens_per_step": 3908.2,
+    "jpeg_kb_per_step": 159.6,
+    "e2e_wall_p50_ms": 898.0,
+    "tok_s_p50": 265.5,
+    "steps_per_min": 64.6
+  },
+  "optimized_p4": {
+    "vision_tokens_per_step": 464.4,
+    "context_tokens_per_step": 302.1,
+    "server_prompt_tokens_per_step": 1898.3,
+    "jpeg_kb_per_step": 34.0,
+    "e2e_wall_p50_ms": 559.2,
+    "e2e_wall_p95_ms": 923.1,
+    "ttft_p50_ms": 478.5,
+    "tok_s_p50": 261.5,
+    "steps_per_min": 100.9,
+    "vision_mode_counts": {
+      "full": 1,
+      "roi": 20,
+      "scaled_896": 29
+    }
+  },
+  "delta": {
+    "vision_tokens_pct": -61.2,
+    "context_tokens_pct": -56.7,
+    "server_prompt_tokens_pct": -51.4,
+    "jpeg_bytes_pct": -78.7,
+    "e2e_wall_p50_delta_ms": -338.8,
+    "tok_s_p50_delta": -4.0,
+    "steps_per_min_delta_pct": 56.2,
+    "passed_wall_under_1200ms": true,
+    "passed_vision_reduced": true,
+    "passed_context_reduced": true
+  },
+  "live_app_e2e": {
+    "status": "done",
+    "wall_ms": 785.2,
+    "ttft_ms": 599.4,
+    "stale_active_tasks": 0,
+    "control_socket_count": 1
+  }
+}

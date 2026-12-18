@@ -83,21 +83,28 @@ class OpenAICompatibleProvider:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
-    async def warm(self) -> None:
-        """Pre-open the keep-alive TCP socket for direct LAN/WireGuard servers."""
-        if not self.base_url:
-            return
-        try:
-            host = urlsplit(self.base_url).hostname
-        except ValueError:
-            return
-        if not _is_direct_lan(host):
-            return
-        await client(self.base_url).get(
-            f"{self.base_url.rstrip('/')}/models",
-            headers=self.headers(),
-            timeout=2.0,
-        )
+    async def warm(self, *, include_fallbacks: bool = True) -> None:
+        """Pre-open keep-alive TCP sockets for direct LAN/WireGuard primary and fallback lanes."""
+        urls = [self.base_url, *(self.fallback_base_urls if include_fallbacks else ())]
+        headers = self.headers()
+        for url in urls:
+            if not url:
+                continue
+            try:
+                host = urlsplit(url).hostname
+            except ValueError:
+                continue
+            if not _is_direct_lan(host):
+                continue
+            try:
+                await client(url).get(
+                    f"{url.rstrip('/')}/models",
+                    headers=headers,
+                    timeout=2.0,
+                )
+            except Exception:
+                # Best-effort keep-alive prefetch; never fail session startup.
+                continue
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)

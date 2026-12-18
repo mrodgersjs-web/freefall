@@ -12,6 +12,9 @@ import json
 from time import perf_counter
 from typing import Any, Sequence
 
+from urllib.parse import urlsplit
+
+from ..config import _is_direct_lan
 from ..providers._http import client
 from ..types import Frame
 from .base import Answer, MalformedDecision, Question
@@ -75,6 +78,16 @@ class RigEdgeDecider:
         self.base_url = base_url.rstrip("/")
         self.name = f"rig-edge:{self.model}"
         self._fallback = LocalDecider()
+
+    async def warm(self) -> None:
+        """Pre-open keep-alive TCP socket for direct LAN/WireGuard edge judge."""
+        try:
+            host = urlsplit(self.base_url).hostname
+        except ValueError:
+            return
+        if not _is_direct_lan(host):
+            return
+        await client(self.base_url).get(f"{self.base_url}/models", timeout=1.5)
 
     async def _query_model(self, model: str, context: str) -> float:
         payload = {

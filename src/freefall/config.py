@@ -235,6 +235,10 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    # P4 context & vision speed optimizations (opt-in so unit tests see raw frames/tables by default)
+    adaptive_vision: bool = False
+    ax_diff_compression: bool = False
+    speculative_warm: bool = True
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation

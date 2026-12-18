@@ -516,11 +516,31 @@ class Session:
     async def warm_provider(self):
         """Get the configured planner ready while the user is still speaking:
         for Codex, start its app-server now (shared, so a request that comes
-        first waits for this start instead of a second one). Only that local
-        process starts; nothing about the screen is sent. Any failure is left
-        for the first request to report, as before."""
+        first waits for this start instead of a second one). For direct LAN/WireGuard
+        HTTP providers, speculatively open keep-alive pools for primary, HA fallback,
+        escalation planner, and edge decider (strictly LAN-only, zero cloud traffic)."""
         try:
-            await get_provider(self.cfg.provider, self.cfg).warm()
+            coros = [get_provider(self.cfg.provider, self.cfg).warm()]
+            if self.cfg.speculative_warm:
+                if self.cfg.escalation_provider:
+                    try:
+                        esc = get_provider(self.cfg.escalation_provider, self.cfg)
+                        warm_esc = getattr(esc, "warm", None)
+                        if callable(warm_esc):
+                            coros.append(warm_esc())
+                    except Exception:
+                        pass
+                if self.cfg.decider:
+                    try:
+                        dec = get_decider(self.cfg.decider, self.cfg)
+                        warm_dec = getattr(dec, "warm", None)
+                        if callable(warm_dec):
+                            coros.append(warm_dec())
+                    except Exception:
+                        pass
+            results = await asyncio.gather(*coros, return_exceptions=True)
+            if results and isinstance(results[0], asyncio.CancelledError):
+                raise results[0]
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1038,6 +1058,9 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                adaptive_vision=cfg.adaptive_vision,
+                ax_diff_compression=cfg.ax_diff_compression,
+                speculative_warm=cfg.speculative_warm,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":

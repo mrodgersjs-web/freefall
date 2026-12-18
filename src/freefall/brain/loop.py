@@ -60,6 +60,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
+from .context_speed import SlidingContextCompressor, adapt_frame_and_table, estimate_text_tokens, vision_tokens_estimate
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
@@ -209,6 +210,10 @@ class BrainConfig:
     # refused here with feedback, and the rest of that turn is skipped: its
     # typing would land in the target app instead.
     background: bool = False
+    # P4 context & vision speed optimizations (opt-in)
+    adaptive_vision: bool = False
+    ax_diff_compression: bool = False
+    speculative_warm: bool = True
     # The longest a run waits while the client holds screen frames (it
     # cannot hide a password field, or Accessibility is off) before it stops
     # and names the cause.
@@ -402,6 +407,8 @@ class Brain:
         self._primary_provider = provider
         self.escalation_provider = escalation_provider
         self._escalated = False
+        self._ctx_compressor = SlidingContextCompressor()
+        self._speculative_warm_task: asyncio.Task | None = None
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -1728,6 +1735,38 @@ class Brain:
         self._planned_held = set(self.gate.held)
         self._plan_app = await self.front_bundle()
         table = self.table
+        vision_stats = {
+            "mode": "full",
+            "out_vision_tok": vision_tokens_estimate(frame.width, frame.height),
+        }
+        if self.cfg.adaptive_vision:
+            frame, table, vision_stats = adapt_frame_and_table(
+                frame,
+                table,
+                turn=turn,
+                repeat_streak=self._repeat_streak,
+                escalated=self._escalated,
+            )
+            self.table = table
+            frames = [*frames[:-1], frame]
+        # Speculatively pre-open direct-LAN keep-alive socket for escalation provider
+        # on early stall/refusal signals so escalation has zero TCP handshake lag.
+        if (
+            self.cfg.speculative_warm
+            and self.escalation_provider is not None
+            and not self._escalated
+            and (self._repeat_streak >= 1 or self._refused_streak >= 1)
+            and self._speculative_warm_task is None
+        ):
+            warm_fn = getattr(self.escalation_provider, "warm", None)
+            if callable(warm_fn):
+                async def _bg_warm(fn=warm_fn):
+                    try:
+                        await fn()
+                    except Exception:
+                        pass
+
+                self._speculative_warm_task = asyncio.create_task(_bg_warm())
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         # feedback clock: this request includes the frames that showed earlier effects
@@ -1749,13 +1788,25 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        if self.cfg.ax_diff_compression:
+            el_lines, ax_stats = self._ctx_compressor.compress_elements(
+                table,
+                self.space,
+                turn=turn,
+                force_full=self._repeat_streak > 0 or self._escalated,
+            )
+            confirmed_view = self._ctx_compressor.compress_confirmed(self.confirmed)
+        else:
+            el_lines = table.lines(self.space) if table else None
+            ax_stats = {"ax_compressed": False}
+            confirmed_view = self.confirmed
         parts = dict(
             task=self.task,
             frame=frame,
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
-            confirmed=self.confirmed,
+            confirmed=confirmed_view,
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
@@ -1764,7 +1815,7 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space) if table else None,
+            elements=el_lines,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
@@ -1801,6 +1852,10 @@ class Brain:
             request_t=request_t,
             context=logged,
             elements=len(table) if table else 0,
+            vision_mode=vision_stats["mode"],
+            vision_tokens_est=vision_stats["out_vision_tok"],
+            context_tokens_est=estimate_text_tokens(context),
+            ax_compressed=bool(ax_stats.get("ax_compressed")),
         )
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
