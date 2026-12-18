@@ -72,7 +72,7 @@ MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        "676e7dfc730a954fba4463b3c03611ab513fa273",
         {
             "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -95,19 +95,19 @@ MODELS = {
     "canary:180m-flash": LocalModel(
         "canary-180m-flash-mix",
         "istupakov/canary-180m-flash-onnx",
-        "a9b578f6113a23995e1e75224ead44db1582e74b",
+        "a5a8427ca53ed2a2f3e7ef61b7bb5fe9c77b50cb",
         {
             "config.json": ("config.json", 193, "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"),
             "vocab.txt": ("vocab.txt", 53555, "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"),
             "decoder-model.mix.onnx": (
                 "decoder-model.int8.onnx",
-                85218444,
-                "e606b2a5560c1d6f2438c81bca47788ba2a23fa084d2175bb3671d164dc80a2a",
+                85230868,
+                "ee46ef52e0c998483814808e6fac5e7bb004e1356aadd478b237fb15798fc5bd",
             ),
             "encoder-model.mix.onnx": (
                 "encoder-model.onnx",
-                497039619,
-                "412ba7a5e2c8c4b925ac3a3d7c2447e631c4d19c7908311a0709c3db36eb051f",
+                497185209,
+                "26bb3b5d51019dc52ab2896204e39544b1df38612c36a9f653db44380fa37bff",
             ),
         },
         "nemo-conformer-aed",
