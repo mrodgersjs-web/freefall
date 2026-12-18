@@ -147,24 +147,67 @@ public final class BuddyModel: ObservableObject {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
             confirm = nil
+            cancelPreview()  // the previewed line will not run
             onConfirm?(c.id, false)
         }
     }
 
-    public func showError(_ text: String) { set(state: .error, text: String(text.prefix(40))) }
+    /// A few plain words on the pill: 40 characters at most, never cut mid-word.
+    public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
+    /// Who answered the confirmation pill; logged with every approval.
+    public enum ConfirmSource: String, Sendable {
+        case click, key
+        case accessibility = "accessibility action"
+        case program  // Freefall itself: a time-out, a state change, a demo
+    }
+
+    /// No approval counts in the first `approveSettle` seconds of a pill: an
+    /// input already on its way (a Return from the agent's typed line, a
+    /// click near where the pill appears) cannot press it.
+    public static let approveSettle = 0.5
+    var clock: () -> Double = { BuddyModel.now }
+    /// Why the input being handled now cannot be the user's (it was posted
+    /// by Freefall, or the executor is acting), or nil.
+    var injectedReason: () -> String? = { BuddyModel.liveInjectedReason() }
+    /// Local log lines (approvals and ignored approvals, with their source).
+    public var onLog: ((String) -> Void)?
+
+    static func liveInjectedReason() -> String? {
+        if let e = (NSApp as NSApplication?)?.currentEvent, InjectedInput.isOurs(e.cgEvent) {
+            return "the event was posted by Freefall"
+        }
+        return InjectedInput.shared.posting ? "Freefall was posting input" : nil
+    }
+
+    /// Why this approval does not count, or nil.
+    static func approvalRefusal(sinceShown: Double, injected: String?) -> String? {
+        if sinceShown < approveSettle { return "it came less than \(approveSettle) s after the pill appeared" }
+        return injected
+    }
+
     public func requestConfirm(id: String, summary: String, countdown: Double) {
-        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: Self.now)
+        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
         Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
     }
 
-    public func answerConfirm(_ approved: Bool) {
+    /// A "no" always counts. A "yes" counts only from the user: never in the
+    /// first `approveSettle` seconds, never from input Freefall posted.
+    public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
+        if approved {
+            if let why = Self.approvalRefusal(sinceShown: clock() - c.start, injected: injectedReason()) {
+                onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
+                return
+            }
+            onLog?("confirmation \(c.id) approved (\(source.rawValue))")
+        }
         confirm = nil
+        if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, approved)
         set(state: approved ? .working : .idle)
     }
@@ -202,10 +245,49 @@ public final class BuddyModel: ObservableObject {
         holdUntil = Self.now + hold + (flight?.duration ?? 0)
     }
 
+    /// The current flight (or where it parked) is a gate preview: nothing was
+    /// clicked, so it lands with no ripple and `cancelPreview` takes it back.
+    public private(set) var previewing = false
+    /// Whether the current flight ends with a click ripple.
+    var flightRipples = true
+
+    /// The gate is deciding a line that acts at `target`: fly there now, as
+    /// feedback only. No ripple on landing; the line itself, if it comes,
+    /// flies again with the normal `fly(to:)`.
+    public func preview(to target: CGPoint) {
+        fly(to: target)
+        flightRipples = false
+        previewing = true
+    }
+
+    /// The previewed line will not run (blocked, declined, timed out, stopped,
+    /// or dropped by the brain): end the flight and go back to the pointer,
+    /// instead of staying parked on a target nothing acts on. No ripple.
+    public func cancelPreview(pointer: CGPoint = Displays.pointer) {
+        guard previewing else { return }
+        previewing = false
+        holdUntil = nil
+        let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+        var p = pose
+        p.trail = []
+        p.tilt = 0
+        p.scale = 1
+        if Theme.Motion.reduce {
+            p.tip = home
+            flight = nil
+        } else {
+            flight = Flight.plan(from: p.tip, to: home, at: Self.now)
+        }
+        pose = p
+        flightRipples = false
+    }
+
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
         holdUntil = nil
+        previewing = false
+        flightRipples = true
         if Theme.Motion.reduce {
             pose.tip = target
             flight = nil
@@ -272,7 +354,7 @@ public final class BuddyModel: ObservableObject {
                 p.trail = []
                 p.tilt = 0
                 p.scale = 1
-                clickRipple(at: f.end)
+                if flightRipples { clickRipple(at: f.end) }
             }
         } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.

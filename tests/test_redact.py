@@ -90,11 +90,11 @@ def test_stream_error_event_is_scrubbed(keys, mock):
 def test_error_codes_survive(keys):
     assert (
         _http._safe_error_text(json.dumps({"error": {"message": "quota", "code": "rate_limited"}}).encode())
-        == "rate_limited: quota"
+        == "quota (rate_limited)"
     )
     assert (
         _http._safe_error_text(b'[{"error": {"message": "model not found", "status": "NOT_FOUND"}}]')
-        == "NOT_FOUND: model not found"
+        == "model not found (NOT_FOUND)"
     )
 
 
@@ -157,3 +157,61 @@ def test_unknown_authorization_scheme_never_leaves_its_token(scheme):
     out = redact(f"upstream said Authorization: {scheme} {token} (401)")
     assert token not in out
     assert MARK in out
+
+
+FAKE_PASS = "-".join(["synthetic", "proxy", "pass"])  # built at runtime, not a literal credential
+
+
+@pytest.mark.parametrize(
+    "text, kept",
+    [
+        (f"InvalidProxy: socks5h://user:ab/{FAKE_PASS}@127.0.0.1:9", "socks5h://[redacted]@127.0.0.1:9"),
+        (
+            f"cannot connect to http://u:p@ss/{FAKE_PASS}@proxy.example:3128 now",
+            "http://[redacted]@proxy.example:3128 now",
+        ),
+        ("https://api.example/v1/models is fine", "https://api.example/v1/models is fine"),
+    ],
+)
+def test_url_credentials_are_scrubbed_whatever_the_password_holds(text, kept):
+    out = redact(text)
+    assert kept in out and FAKE_PASS not in out
+
+
+def test_proxy_passwords_in_use_are_scrubbed_anywhere(monkeypatch):
+    # A password from the proxy setting is hidden even outside a URL, raw or
+    # percent-decoded; nothing needs to pass it in as extra.
+    # Built at runtime from parts, so no literal looks like a credential.
+    head, tail = "synthetic", "proxy-pass"
+    raw, encoded = f"{head}/{tail}", f"{head}%2F{tail}"
+    monkeypatch.setenv("SOCKS_PROXY", "socks5://user:" + encoded + "@127.0.0.1:9")
+    out = redact(f"auth failed: {raw} and {encoded}")
+    assert tail not in out and out.count(MARK) == 2
+
+
+@pytest.mark.parametrize("unit", ["http://a/", "://", "a@", "http://u:p@h/"])
+def test_redact_stays_fast_on_long_text_without_spaces(unit):
+    # A provider can return a huge error body; the URL scrub must stay linear.
+    import time
+
+    text = unit * (200_000 // len(unit))
+    start = time.perf_counter()
+    out = redact(text)
+    assert time.perf_counter() - start < 0.2
+    assert len(out) <= len(text)
+
+
+def test_redact_scans_only_the_first_64_kb():
+    from freefall.redact import MAX_SCAN
+
+    out = redact("x" * MAX_SCAN + "tail")
+    assert len(out) == MAX_SCAN and "tail" not in out
+
+
+def test_ollama_api_key_is_scrubbed_from_provider_errors(mock, monkeypatch):
+    # public #1276, #1283: a gateway that echoes the Ollama key back.
+    odd_ollama = "-".join(["zz9ollama", "synthetic", "777"])
+    monkeypatch.setenv("OLLAMA_API_KEY", odd_ollama)
+    mock(lambda r: httpx.Response(401, json={"error": {"message": f"bad key {odd_ollama}"}}))
+    err = fail_with(get_provider("ollama:llava", Config()))
+    assert odd_ollama not in err and MARK in err

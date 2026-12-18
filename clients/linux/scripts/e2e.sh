@@ -2,7 +2,7 @@
 # Linux end-to-end test of the real backends: Xvfb, a private session bus,
 # at-spi2-core and two GTK fixture windows (the target, and another app
 # stacked over it). Runs on Linux only (CI: ubuntu-latest). Nothing on a
-# real screen is captured or touched: everything happens on display :87.
+# real screen is captured or touched: each run starts its own display.
 #
 # Ubuntu packages:
 #   sudo apt-get install -y xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0
@@ -12,8 +12,6 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
-SCRATCH="$ROOT/.scratch/linux-e2e"
-DISPLAY_NUM=87
 # The fixture needs PyGObject, which the distribution's Python has.
 FIXTURE_PYTHON=${FIXTURE_PYTHON:-/usr/bin/python3}
 
@@ -24,24 +22,40 @@ fi
 
 # Re-run inside a private D-Bus session so nothing reaches the user's bus.
 if [ -z "${FREEFALL_E2E_INNER:-}" ]; then
-  mkdir -p "$SCRATCH"
   exec env FREEFALL_E2E_INNER=1 dbus-run-session -- "$0" "$@"
 fi
 
+mkdir -p "$ROOT/.scratch"
+SCRATCH=$(mktemp -d "$ROOT/.scratch/linux-e2e.XXXXXXXX")
 PIDS=()
 cleanup() {
+  local result=$?
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+  if [ "$result" -eq 0 ]; then
+    rm -rf -- "$SCRATCH"
+  else
+    printf 'Xvfb test logs kept in %s\n' "$SCRATCH" >&2
+  fi
 }
 trap cleanup EXIT
 
-Xvfb ":$DISPLAY_NUM" -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR \
-  >"$SCRATCH/xvfb.log" 2>&1 &
+# Xvfb selects an unused display and writes the number once it is ready.
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR \
+  3>"$SCRATCH/display" >"$SCRATCH/xvfb.log" 2>&1 &
 PIDS+=($!)
-export DISPLAY=":$DISPLAY_NUM"
 for _ in $(seq 100); do
-  [ -S "/tmp/.X11-unix/X$DISPLAY_NUM" ] && break
+  [ -s "$SCRATCH/display" ] && break
+  kill -0 "${PIDS[0]}" 2>/dev/null || break
   sleep 0.05
 done
+if ! read -r DISPLAY_NUM <"$SCRATCH/display" || [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ ]]; then
+  echo "Xvfb did not report a display" >&2
+  cat "$SCRATCH/xvfb.log" >&2
+  exit 1
+fi
+printf 'Xvfb ready on display :%s\n' "$DISPLAY_NUM"
+export DISPLAY=":$DISPLAY_NUM"
 
 # The accessibility bus (at-spi2-core). The registry daemon starts on demand.
 LAUNCHER=""

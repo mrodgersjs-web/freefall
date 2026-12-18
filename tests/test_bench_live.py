@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from freefall import bench_live
+from freefall.audio.sources import write_wav
 from freefall.commands import Command, parse_all
 from freefall.config import Config
 
@@ -25,6 +26,22 @@ class StubProcess:
 
 def make_bench(tmp_path):
     return bench_live.Bench(Config(), freefall=tmp_path / "freefall", fixture=tmp_path / "fixture", out_dir=tmp_path)
+
+
+@pytest.mark.parametrize("source_rate", [16_000, 24_000, 44_100, 48_000])
+def test_read_wav_preserves_speech_timing_at_wire_rate(tmp_path, source_rate):
+    path = tmp_path / "request.wav"
+    half_second = source_rate // 2
+    source = b"\x00\x00" * half_second + b"\x00\x10" * half_second
+    write_wav(path, source, source_rate)
+
+    pcm, rate = bench_live.read_wav(path)
+    assert rate == 24_000
+    assert len(pcm) == 24_000 * 2  # one second of PCM16
+    assert any(pcm[len(pcm) // 2 :])
+    assert bench_live.voiced_span(pcm, rate) == pytest.approx((0.5, 1.0))
+    if source_rate == 24_000:
+        assert pcm == source
 
 
 def test_calibration_uses_target_crop_only_for_scripts(monkeypatch, tmp_path):

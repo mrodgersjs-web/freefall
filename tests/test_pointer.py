@@ -31,6 +31,15 @@ from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import Session
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 W, H = 400, 300
 APP = (100, 80, 300, 220)  # the target app's window in frame px; black elsewhere
@@ -231,6 +240,26 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     assert [o["frame_id"] for o in obs] == sorted({o["frame_id"] for o in obs})
 
 
+def test_pointer_times_out_without_the_last_command_ack(monkeypatch):
+    monkeypatch.setattr("freefall.point.dexter.STEP_TIMEOUT_S", 0.01)
+    steps = [(rows(0.5, 0.5, left=(1, 0, 0, 0)), None), (rows(0.5, 0.5), "complete")]
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        await asyncio.Future()
+
+    async def go():
+        async with dexter(steps) as (fake, connect):
+            p = DexterPointer("ws://127.0.0.1:8770/ws", max_seconds=3, connect=connect)
+            return await p.point("Click Search", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+
+    result = asyncio.run(go())
+    assert lines == ["click 200 150"]
+    assert result.steps == 2 and result.status == "timeout"
+    assert "acknowledgement" in result.detail
+
+
 def test_dry_run_stops_after_the_first_press():
     steps = [(rows(0.2, 0.2), None), (rows(0.2, 0.2, left=(1, 0, 1, 0)), None)] + [(rows(0.2, 0.2), None)] * 20
     result, lines, _ = asyncio.run(run_pointer(steps, stop_after_press=True))
@@ -332,7 +361,7 @@ def brain_with(pointer, script):
         decider=decider,
         ring=ring,
         executor=Executor(backend, clock, ks),
-        gate=SafetyGate(decider),
+        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),
@@ -582,3 +611,37 @@ def test_mcp_point_tool_quotes_the_instruction():
     parsed = parse_line(args["lines"][0])
     assert parsed.verb == "point" and parsed.args["text"] == 'Click "Apply" \\ now'
     assert json.dumps(args)  # plain data over the control channel
+
+
+@pytest.mark.parametrize(
+    "url, proxy",
+    [("ws://127.0.0.1:8770/ws", None), ("ws://[::1]:8770/ws", None), ("wss://gpu.example.net/ws", True)],
+)
+def test_a_remote_dexter_server_goes_through_the_system_proxy(monkeypatch, url, proxy):
+    import websockets.asyncio.client
+
+    seen = {}
+
+    async def connect(uri, **kwargs):
+        seen.update(kwargs, uri=uri)
+
+    monkeypatch.setattr(websockets.asyncio.client, "connect", connect)
+    asyncio.run(DexterPointer(url)._open())
+    assert seen["uri"] == url and seen["proxy"] is proxy
+
+
+@pytest.mark.parametrize(
+    "proxy_url, error",
+    [
+        ("http://alice:s3cret@[::1]:1", "ConnectionRefusedError"),  # nothing listening
+        ("ftp://alice:s3cret@[::1]:1", "InvalidProxy"),  # a scheme websockets cannot use
+    ],
+)
+def test_a_bad_system_proxy_fails_cleanly_without_echoing_it(monkeypatch, proxy_url, error):
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    with pytest.raises(PointerError) as err:
+        asyncio.run(probe("wss://gpu.example.net/ws", key="k", timeout=5.0))
+    assert str(err.value) == f"cannot reach wss://gpu.example.net/ws ({error})"
+    assert "s3cret" not in str(err.value) and "alice" not in str(err.value)

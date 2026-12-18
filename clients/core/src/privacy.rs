@@ -11,7 +11,7 @@
 //! everything under them are never listed. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
-use crate::protocol::AxElement;
+use crate::protocol::{AxElement, DisplayInfo};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +79,29 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x2 = (a[0] + a[2]).min(b[0] + b[2]);
     let y2 = (a[1] + a[3]).min(b[1] + b[3]);
     (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
+}
+
+/// Windows lists windows topmost first. For the first visible window of
+/// this app instance, pick the display showing the largest part of it.
+/// On equal areas keep the earlier display (primary first).
+pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
+    for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
+        let mut best = None;
+        let mut area = 0.0;
+        for d in displays {
+            let [x, y] = d.origin;
+            if let Some([_, _, w, h]) = intersect(window.rect, [x, y, d.width_pt, d.height_pt])
+                && w * h > area
+            {
+                area = w * h;
+                best = Some(d.id);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
 }
 
 /// Decide what one frame may show.
@@ -183,7 +206,55 @@ pub struct AxNode {
     pub secure: bool,
     pub owner: Option<TargetBinding>,
     pub rect: [i64; 4],
+    /// A dialog, sheet or alert (AT-SPI dialog, alert or file chooser; a UI
+    /// Automation dialog or modal window). Its title and text become the
+    /// `dialog` of every element under it, as on macOS: the gate reads an OK
+    /// button under "Delete Report 12? This cannot be undone." as a delete.
+    pub dialog: bool,
     pub children: Vec<AxNode>,
+}
+
+/// Longest `dialog` text, in characters (as on macOS).
+pub const DIALOG_LIMIT: usize = 200;
+/// Nodes read under a dialog for its text.
+const DIALOG_NODES: usize = 80;
+
+/// A dialog's title (its name, else its description), then the text nodes
+/// under it, whitespace collapsed, repeats dropped, on one line and capped
+/// at DIALOG_LIMIT characters. A bounded walk that never reads under a
+/// secure field nor into another process's nodes.
+pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
+    let own = d
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .or(d.label.as_deref());
+    let mut parts: Vec<&str> = own.into_iter().collect();
+    let mut stack: Vec<&AxNode> = d.children.iter().rev().collect();
+    let mut seen = 0;
+    while let Some(n) = stack.pop() {
+        if seen >= DIALOG_NODES {
+            break;
+        }
+        seen += 1;
+        if n.secure || n.owner != Some(binding) {
+            continue; // and nothing under it
+        }
+        if n.role == "text"
+            && let Some(t) = n.title.as_deref().or(n.value.as_deref())
+        {
+            parts.push(t);
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.join(" ").chars().take(DIALOG_LIMIT).collect()
 }
 
 pub const MAX_ELEMENTS: usize = 150;
@@ -198,8 +269,11 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    let mut found: Vec<(u8, &AxNode)> = Vec::new();
-    fn walk<'a>(n: &'a AxNode, binding: TargetBinding, frame: [u32; 2], out: &mut Vec<(u8, &'a AxNode)>) {
+    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+    let mut found: Found = Vec::new();
+    /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
+    /// no text keeps the one around it: the field is never dropped.
+    fn walk<'a>(n: &'a AxNode, binding: TargetBinding, frame: [u32; 2], dialog: Option<&str>, out: &mut Found<'a>) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
@@ -213,22 +287,24 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n));
+            out.push((g, n, dialog.map(str::to_string)));
         }
+        let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
+        let inner = own.as_deref().or(dialog);
         for c in &n.children {
-            walk(c, binding, frame, out);
+            walk(c, binding, frame, inner, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, &mut found);
+        walk(r, binding, frame, None, &mut found);
     }
-    found.sort_by_key(|(g, n)| (*g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n))| AxElement {
+        .map(|(i, (_, n, dialog))| AxElement {
             n: Some(i as u32 + 1),
             role: n.role.clone(),
             title: n.title.clone(),
@@ -237,6 +313,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             id: n.id.clone(),
             value: n.value.clone(),
             enabled: (!n.enabled).then_some(false),
+            dialog,
             x: n.rect[0],
             y: n.rect[1],
             w: n.rect[2],
@@ -300,6 +377,32 @@ mod tests {
                 windows: None
             }
         );
+    }
+
+    #[test]
+    fn private_display_follows_the_top_window_of_the_bound_instance() {
+        let display = |id, origin| DisplayInfo {
+            id,
+            origin,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale: 1.0,
+        };
+        let displays = [display(1, [0.0, 0.0]), display(7, [-1280.0, -200.0])];
+        let win = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
+        let primary = [50.0, 50.0, 800.0, 500.0];
+        let windows = [
+            win(OTHER, primary, true),
+            win(REUSED, primary, true),
+            win(APP, primary, false),
+            win(APP, [10.0, -150.0, 100.0, 50.0], true), // gap between displays
+            win(APP, [-320.0, 50.0, 400.0, 200.0], true),
+            win(APP, primary, true),
+        ];
+        assert_eq!(private_display(APP, &displays, &windows), Some(7));
+        assert_eq!(private_display(APP, &displays, &windows[..4]), None);
+        let tie = win(APP, [-100.0, 10.0, 200.0, 50.0], true);
+        assert_eq!(private_display(APP, &displays, &[tie]), Some(1));
     }
 
     #[test]
@@ -384,6 +487,52 @@ mod tests {
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+    }
+
+    #[test]
+    fn elements_in_a_dialog_carry_its_title_and_text() {
+        let mut win = node("window", "Reports", APP, [0, 0, 400, 300]);
+        let mut dialog = node("group", "Delete report", APP, [50, 50, 300, 200]);
+        dialog.dialog = true;
+        let mut pw = node("field", "Password", APP, [60, 100, 100, 20]);
+        pw.secure = true;
+        pw.children.push(node("text", "hunter2", APP, [60, 100, 10, 10]));
+        dialog.children = vec![
+            node("text", "Delete  \"Report 12\"?", APP, [60, 60, 200, 20]),
+            node("text", "This cannot\nbe undone.", APP, [60, 80, 200, 20]),
+            node("text", "Delete report", APP, [60, 90, 200, 5]), // the title again: once
+            pw,
+            node("text", "Other app", OTHER, [60, 120, 50, 10]),
+            node("button", "OK", APP, [60, 150, 50, 20]),
+        ];
+        win.children = vec![node("button", "New", APP, [10, 10, 50, 20]), dialog];
+        let (table, _) = element_table(&[win], APP, [400, 300]);
+        let ok = table.iter().find(|e| e.title.as_deref() == Some("OK")).unwrap();
+        let text = "Delete report Delete \"Report 12\"? This cannot be undone.";
+        assert_eq!(ok.dialog.as_deref(), Some(text));
+        let new = table.iter().find(|e| e.title.as_deref() == Some("New")).unwrap();
+        assert_eq!(new.dialog, None, "outside the dialog");
+        assert!(
+            serde_json::to_value(new).unwrap().get("dialog").is_none(),
+            "omitted outside"
+        );
+        assert_eq!(serde_json::to_value(ok).unwrap()["dialog"], text);
+    }
+
+    #[test]
+    fn dialog_text_is_capped_and_an_empty_inner_dialog_keeps_the_outer_one() {
+        let mut outer = node("window", "Erase disk?", APP, [0, 0, 400, 300]);
+        outer.dialog = true;
+        let mut inner = node("group", "", APP, [0, 0, 400, 300]);
+        inner.title = None;
+        inner.dialog = true;
+        inner.children = vec![node("button", "Erase", APP, [10, 10, 50, 20])];
+        outer.children = vec![inner];
+        let (table, _) = element_table(&[outer], APP, [400, 300]);
+        assert_eq!(table[0].dialog.as_deref(), Some("Erase disk?"));
+        let mut long = node("window", &"x".repeat(500), APP, [0, 0, 400, 300]);
+        long.dialog = true;
+        assert_eq!(dialog_text(&long, APP).chars().count(), DIALOG_LIMIT);
     }
 
     #[test]

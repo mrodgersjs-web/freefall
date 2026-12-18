@@ -529,6 +529,84 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
 
 
+def test_a_cancelled_request_is_cancelled_at_every_loop_step():
+    """CodexClient.request (thread/start, turn/start) cancelled at each loop
+    step around Codex's immediate reply: a cancel the task accepted always
+    ends in CancelledError, never in a returned reply."""
+
+    class Echo(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if "id" in msg and "method" in msg:
+                self.from_codex.put_nowait({"id": msg["id"], "result": {"ok": True}})
+
+    async def go():
+        t = Echo()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        lost = []
+        try:
+            for step in range(12):
+                task = asyncio.create_task(client.request("ping", {}, timeout=5))
+                for _ in range(step):
+                    await asyncio.sleep(0)
+                if not task.cancel():
+                    continue  # it had already finished: nothing to drop
+                try:
+                    await task
+                    lost.append(step)
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            await client.close()
+        return lost
+
+    assert asyncio.run(go()) == []
+
+
+def test_a_cancel_that_lands_as_a_message_arrives_still_cancels_the_turn():
+    """The brain cancels a speculative planner turn when step_done says the
+    task is done. On Python 3.11, asyncio.wait_for dropped that cancel when
+    Codex's next message (here turn/completed) arrived in the same loop step:
+    the stream then ended normally and the brain waited forever for a turn
+    it had cancelled. The cancel must win."""
+    got: list[str] = []
+    outcome: dict = {}
+
+    async def turn(t):
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ['done "ok"']}),
+            }
+        )
+
+    async def consume(p):
+        async def read():
+            async for chunk in p.stream(MSGS, images=[FRAME]):
+                got.append(chunk)
+
+        task = asyncio.create_task(read())
+        while not got:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the stream is back waiting for Codex's next message
+        client = next(iter(chatgpt._CLIENTS.values()))
+        # The message and the cancel in the same loop step: the turn is still
+        # running when it is cancelled.
+        client._threads["T"].put_nowait(note("turn/completed", turn={"id": "U", "status": "completed"}))
+        assert task.cancel()
+        try:
+            await asyncio.wait_for(task, 5)
+            outcome["result"] = "finished"
+        except asyncio.CancelledError:
+            outcome["result"] = "cancelled"
+
+    run_memory(turn, consume)
+    assert got == ['done "ok"\n']
+    assert outcome["result"] == "cancelled"
+
+
 @pytest.mark.parametrize(
     "item",
     [
@@ -563,6 +641,61 @@ def test_approval_requests_are_cancelled():
 
     _, t = run_memory(turn, consume)
     assert {"id": 9, "result": {"decision": "cancel"}} in t.sent
+
+
+# What Codex sent in public issue #1492: the API's JSON body as its message.
+PLAN_MODEL_ERROR = json.dumps(
+    {
+        "type": "error",
+        "status": 400,
+        "error": {
+            "type": "invalid_request_error",
+            "message": "The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account.",
+            "code": "model_not_found",
+            "subreason": "chatgpt_account_model_not_supported",
+        },
+    },
+    separators=(",", ":"),
+)
+
+
+@pytest.mark.parametrize(
+    "model, hint",
+    [
+        ("", "Codex used the model in its own settings"),
+        ("gpt-6.1-terra", 'Freefall asked Codex for "gpt-6.1-terra". Set the model to "default"'),
+    ],
+)
+def test_a_model_the_plan_does_not_offer_reads_plainly_and_says_what_to_do(model, hint):
+    async def turn(t):
+        await t.from_codex.put(note("error", error={"message": PLAN_MODEL_ERROR}, willRetry=False))
+
+    async def consume(p):
+        p.model = model
+        with pytest.raises(ProviderError) as caught:
+            async for _ in p.stream(MSGS):
+                pass
+        return str(caught.value)
+
+    text, _ = run_memory(turn, consume)
+    assert text.startswith(
+        "Codex error: The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account."
+    )
+    assert '{"type"' not in text and hint in text
+
+
+def test_codex_error_keeps_plain_messages_and_cut_json():
+    assert chatgpt.codex_error("Codex error", {"message": "rate limited"}, "") == "Codex error: rate limited"
+    assert chatgpt.codex_error("Codex error", {}, "") == "Codex error: unknown"
+    assert chatgpt.codex_error("Codex turn failed", "not a dict", None) == "Codex turn failed: unknown"
+    # A prefix before the JSON stays; a body with no inner message stays raw.
+    assert chatgpt.codex_error("Codex error", {"message": 'upstream 400: {"error":{"message":"bad"}}'}, "") == (
+        "Codex error: upstream 400: bad"
+    )
+    assert chatgpt.codex_error("Codex error", {"message": '{"detail":1}'}, "") == 'Codex error: {"detail":1}'
+    # A body cut short is not JSON: the raw text stays, and the hint still comes.
+    cut = chatgpt.codex_error("Codex error", {"message": PLAN_MODEL_ERROR[:200]}, None)
+    assert cut.startswith('Codex error: {"type":"error"') and 'Set the model to "default"' in cut
 
 
 def test_stopping_mid_turn_interrupts_codex():
@@ -644,6 +777,28 @@ def test_a_hung_turn_times_out_and_is_interrupted(codex, monkeypatch):
 
     asyncio.run(go())
     assert any(e.get("in", {}).get("method") == "turn/interrupt" for e in codex.entries())
+
+
+def test_codex_login_works_without_restarting_the_brain(codex):
+    """Public #1533: a brain started while Codex was signed out kept that
+    app-server, so `codex login` was ignored until Freefall restarted."""
+    codex.mode("signed-out")
+    p = provider_for(codex)
+
+    async def go():
+        try:
+            for _ in range(2):
+                with pytest.raises(ProviderError, match="not signed in"):
+                    "".join([c async for c in p.stream(MSGS)])
+            codex.mode("lines")  # the user runs `codex login`
+            return "".join([c async for c in p.stream(MSGS)])
+        finally:
+            await chatgpt.close_all()
+
+    assert asyncio.run(go()) == 'press cmd+t\ndone "opened a new Safari tab"\n'
+    starts = [e for e in codex.entries() if e.get("argv", [None])[0] == "app-server"]
+    assert len(starts) == 3  # each signed-out app-server was closed, not reused
+    assert not chatgpt._CLIENTS or all(c.account for c in chatgpt._CLIENTS.values())
 
 
 def test_one_codex_process_serves_many_turns(codex):

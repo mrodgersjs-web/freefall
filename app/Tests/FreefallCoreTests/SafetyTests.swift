@@ -1,7 +1,21 @@
+import Foundation
 import Testing
 @testable import FreefallCore
 
 @Suite struct SafetyTests {
+    @Test func sessionClockPlacesHostTimesOnItsOwnClock() throws {
+        // ScreenCaptureKit's displayTime is in host ticks; the brain compares
+        // it with a command's `at`, which is this clock.
+        let start = DispatchTime.now().uptimeNanoseconds
+        let clock = SessionClock(startNanos: start)
+        #expect(clock.at(uptimeNanos: start + 1_500_000_000) == 1.5)
+        #expect(clock.at(uptimeNanos: start - 1) == nil)
+        let before = clock.now()
+        let captured = try #require(clock.at(hostTicks: mach_absolute_time()))
+        let after = clock.now()
+        #expect(captured >= before - 0.001 && captured <= after + 0.001)
+    }
+
     @Test func escapeTwiceWithinOneSecond() {
         var k = KillSwitch()
         let first = k.onEscape(at: 1.0)
@@ -39,6 +53,61 @@ import Testing
         ])
         #expect(d == [.ignore, .interrupt, .interrupt, .interrupt, .ignore])
         #expect(a.idleFor(now: 6) == 1)
+    }
+
+    // Karabiner-Elements posts untagged flagsChanged events that repeat the
+    // current modifier state when the frontmost app changes (#371).
+    @Test func flagsChangedWithoutAStateChangeDoesNotInterrupt() {
+        let shift: UInt64 = 0x20000
+        var a = InputArbiter()
+        let d = run(&a, [
+            (ObservedInput(kind: .flagsChanged, time: 1, flags: 0), true),
+            (ObservedInput(kind: .flagsChanged, time: 1.1, flags: 0), true),
+            (ObservedInput(kind: .flagsChanged, time: 2, flags: shift), false),
+            (ObservedInput(kind: .flagsChanged, time: 3, flags: shift), true),
+        ])
+        #expect(d == [.ignore, .ignore, .ignore, .ignore])
+        #expect(a.idleFor(now: 3) == 1)
+        // A real key still takes over after the noise.
+        #expect(a.observe(ObservedInput(kind: .keyDown, keyCode: 0, time: 4), agentBusy: true) == .interrupt)
+    }
+
+    @Test func realModifierPressOrReleaseStillTakesOver() {
+        let shift: UInt64 = 0x20000, command: UInt64 = 0x100000
+        var a = InputArbiter()
+        let d = run(&a, [
+            (ObservedInput(kind: .flagsChanged, time: 1, flags: shift), true),          // press shift
+            (ObservedInput(kind: .flagsChanged, time: 2, flags: shift | command), true), // add command while holding shift
+            (ObservedInput(kind: .flagsChanged, time: 3, flags: shift), true),          // release command
+            (ObservedInput(kind: .flagsChanged, time: 4, flags: 0), true),              // release shift
+        ])
+        #expect(d == [.interrupt, .interrupt, .interrupt, .interrupt])
+    }
+
+    @Test func modifierHeldBeforeTheRunThenReleasedTakesOver() {
+        let option: UInt64 = 0x80000
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1, flags: option), agentBusy: false) == .ignore)
+        // A remapper repeating the held state mid-run is not a takeover.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: option), agentBusy: true) == .ignore)
+        // Letting go of the key is.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: 0), agentBusy: true) == .interrupt)
+    }
+
+    @Test func ownTaggedModifierEventsDoNotMoveTheKnownState() {
+        let command: UInt64 = 0x100000
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, userData: Freefall.eventTag, time: 1, flags: command), agentBusy: true) == .ignore)
+        #expect(a.lastFlags == 0)
+        // An untagged event that repeats the state before ours is still no change.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: 0), agentBusy: true) == .ignore)
+        // The user pressing command is a change.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: command), agentBusy: true) == .interrupt)
+    }
+
+    @Test func flagsChangedWithoutKnownStateStillInterrupts() {
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1), agentBusy: true) == .interrupt)
     }
 
     @Test func smallMouseJitterDoesNotInterrupt() {

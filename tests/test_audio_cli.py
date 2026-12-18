@@ -2,6 +2,7 @@ import array
 import asyncio
 import json
 import math
+import os
 
 import pytest
 
@@ -79,6 +80,43 @@ def test_wav_roundtrip_and_resample(tmp_path):
     pcm, rate = read_wav(path)
     assert rate == RATE and len(pcm) == len(tone(0.2))
     assert abs(len(resample(pcm, RATE, 24000)) / 2 - 0.2 * 24000) <= 2
+
+
+@pytest.fixture
+def voice_home(tmp_path, monkeypatch):
+    home = tmp_path / "Test 名"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~").mkdir()
+    write_wav(tmp_path / "~" / "request.wav", silence(0.01), RATE)
+    return home
+
+
+async def play_voice_file(argument):
+    args = build_parser().parse_args(["run", "--voice-file", argument])
+    return [chunk async for chunk in wav_chunks(args.voice_file, realtime=False)]
+
+
+@pytest.mark.parametrize(
+    ("argument", "expected"),
+    [
+        (os.path.join("~", "voice sample.wav"), tone),
+        ("~/request.wav", tone),
+        ("./~/request.wav", silence),
+    ],
+)
+def test_voice_file_home_paths(voice_home, argument, expected):
+    write_wav(voice_home / "voice sample.wav", tone(0.01), RATE)
+    write_wav(voice_home / "request.wav", tone(0.01), RATE)
+    assert asyncio.run(play_voice_file(argument)) == [(expected(0.01), RATE)]
+
+
+def test_missing_home_recording_reports_the_argument_even_with_a_local_copy(voice_home):
+    with pytest.raises(FileNotFoundError) as error:
+        asyncio.run(play_voice_file("~/request.wav"))
+    assert error.value.filename == "~/request.wav"
 
 
 def test_voice_pipeline_acts_before_utterance_ends(tmp_path):

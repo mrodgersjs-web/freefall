@@ -35,10 +35,13 @@ import subprocess
 import tempfile
 import time
 import wave
+from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .audio.sources import resample
 from .config import Config
+from .console import pad
 
 # A person pauses between the two instructions; `say` needs the pause spelled out.
 REQUEST = "Search for Jev, J E V. [[slnc 800]] Then open the second result."
@@ -46,6 +49,7 @@ REQUEST_TEXT = "Search for Jev, J E V. Then open the second result."
 EXPECT_SEARCH = "Results for Jev"
 EXPECT_OPEN = "Opened Jev result 2"
 HEADER = struct.Struct(">BdI")
+WIRE_RATE = 24_000
 CHUNK_S = 0.04
 CLIENTS = ("headless", "overlay")  # the headless client, and the same client with the app's companion overlay
 
@@ -92,34 +96,35 @@ class RunResult:
 def make_wav(text: str, out: Path) -> Path:
     aiff = out.with_suffix(".aiff")
     subprocess.run(["say", "-o", str(aiff), text], check=True)
-    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", str(aiff), str(out)], check=True)
+    subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{WIRE_RATE}", "-c", "1", str(aiff), str(out)], check=True)
     aiff.unlink(missing_ok=True)
     return out
 
 
 def read_wav(path: Path) -> tuple[bytes, int]:
+    """Use the wire rate for both speech timing and playback."""
     with wave.open(str(path)) as w:
         if w.getsampwidth() != 2 or w.getnchannels() != 1:
             raise ValueError("need 16-bit mono WAV")
-        return w.readframes(w.getnframes()), w.getframerate()
+        return resample(w.readframes(w.getnframes()), w.getframerate(), WIRE_RATE), WIRE_RATE
 
 
 def voiced_span(pcm: bytes, rate: int, threshold_db: float = -40.0) -> tuple[float, float]:
     """(first, last) voiced second, from 20 ms RMS frames."""
     a = array.array("h")
     a.frombytes(pcm)
-    step = rate // 50
-    voiced = []
+    step = max(1, rate // 50)
+    first, end = None, 0
     for i in range(0, len(a), step):
         seg = a[i : i + step]
-        if not seg:
-            continue
         rms = math.sqrt(sum(x * x for x in seg) / len(seg)) / 32768
         if rms > 0 and 20 * math.log10(rms) > threshold_db:
-            voiced.append(i / rate)
-    if not voiced:
+            if first is None:
+                first = i
+            end = i + len(seg)
+    if first is None:
         return 0.0, len(a) / rate
-    return voiced[0], voiced[-1] + 0.02
+    return first / rate, end / rate
 
 
 # ------------------------------------------------------------- accounting
@@ -263,26 +268,29 @@ class Bench:
 
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
-        fh = log_path.open("w", encoding="utf-8")
-        proc = await asyncio.create_subprocess_exec(
-            *self.client_args(client),
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-        )
-        for _ in range(100):
-            await asyncio.sleep(0.1)
-            new = set(self.hub.sessions) - before
-            if new:
-                s = new.pop()
-                if await s.ring.wait_first(8):
-                    return proc, s, fh
-                break
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass  # the client already exited
-        await proc.wait()
-        fh.close()
+        async with AsyncExitStack() as startup:
+            fh = startup.enter_context(log_path.open("w", encoding="utf-8"))
+            proc = await asyncio.create_subprocess_exec(
+                *self.client_args(client),
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+            )
+
+            async def reap():
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+
+            startup.push_async_callback(reap)
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                new = set(self.hub.sessions) - before
+                if new:
+                    s = new.pop()
+                    if await s.ring.wait_first(8):
+                        startup.pop_all()  # run_one now owns the client and log
+                        return proc, s, fh
+                    break
         if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
@@ -454,7 +462,8 @@ class Bench:
                 r.notes.append(f"freefall exited early with code {proc.returncode}")
             try:
                 proc.terminate()
-                await asyncio.wait_for(proc.wait(), 5)
+                async with asyncio.timeout(5):
+                    await proc.wait()
             except ProcessLookupError:
                 pass  # already gone; reported above
             except TimeoutError:
@@ -565,6 +574,19 @@ def _col(r: RunResult) -> str:
     return r.mode if r.client == "headless" else f"{r.mode} ({r.client})"
 
 
+def _progress(r: RunResult, i: int) -> str:
+    """One line per run. The mode and client come first in a column of their
+    own, padded by the columns a terminal draws rather than by characters, so
+    the numbers stay in line whatever the name is."""
+    return (
+        f"{pad(_col(r), 18)} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
+        f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
+        f"frame->decided {_fmt(r.frame_to_decided_ms)} ms, decided->posted {_fmt(r.decided_to_posted_ms)} ms, "
+        f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
+        f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}"
+    )
+
+
 def _columns(results: list[RunResult]) -> list[str]:
     seen = list(dict.fromkeys(_col(r) for r in results))
     return sorted(seen, key=lambda c: (not c.startswith("live"), "(" in c, c))
@@ -661,13 +683,7 @@ async def bench_live(args, cfg: Config) -> int:
                 except Exception as exc:
                     r = RunResult(mode, i, client, notes=[f"{type(exc).__name__}: {exc}"[:300]])
                 results.append(r)
-                print(
-                    f"{_col(r):<18} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
-                    f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
-                    f"frame->decided {_fmt(r.frame_to_decided_ms)} ms, decided->posted {_fmt(r.decided_to_posted_ms)} ms, "
-                    f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
-                    f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}"
-                )
+                print(_progress(r, i))
                 for n in r.notes:
                     if "error" in n.lower() or not r.ok:
                         print(f"           {n[:200]}")

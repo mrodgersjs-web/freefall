@@ -5,15 +5,20 @@ import SwiftUI
 /// (See, Send, Think, Act, App, Check). 780 x 520.
 struct HistoryView: View {
     @ObservedObject var state: AppState
-    @State var selection: String?
-    @State var query = ""
+    @ViewState var selection: String?
+    @ViewState var query = ""
 
     var filtered: [TaskRecord] {
         Self.filter(state.tasks, matching: query)
     }
 
+    private static func searchTerm(_ query: String) -> String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func filter(_ tasks: [TaskRecord], matching query: String) -> [TaskRecord] {
-        query.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        let term = searchTerm(query)
+        return term.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(term) }
     }
 
     var groups: [(String, [TaskRecord])] {
@@ -45,7 +50,7 @@ struct HistoryView: View {
             if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
                 detail(t)
             } else {
-                Text(query.isEmpty ? "No tasks yet" : "No tasks match your search").font(T.body).foregroundStyle(P.ink2)
+                Text(Self.searchTerm(query).isEmpty ? "No tasks yet" : "No tasks match your search").font(T.body).foregroundStyle(P.ink2)
             }
         }
         .tint(P.canopy)

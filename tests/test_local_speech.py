@@ -54,6 +54,24 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert not local_speech.installed(SPEC)
 
 
+def test_overlapping_speech_installs_keep_each_download_intact(files):
+    second_folder = None
+
+    def progress(_):
+        nonlocal second_folder
+        if second_folder is None:
+            # Pause the first write while the other installer completes.
+            with web(files) as other_client:
+                second_folder = local_speech.install(SPEC, http=other_client)
+
+    with web(files) as client:
+        folder = local_speech.install(SPEC, progress, http=client)
+
+    assert folder == second_folder
+    assert all((folder / name).read_bytes() == data for name, data in files.items())
+    assert not list(folder.glob("*.part"))
+
+
 def test_a_wrong_or_failed_download_never_looks_installed(files):
     with pytest.raises(local_speech.LocalSpeechError, match="not the expected"):
         local_speech.install(SPEC, http=web({**files, "a.onnx": b"x" * 5000}))

@@ -48,7 +48,7 @@ enum Shots {
             w.backgroundColor = .clear
             w.contentView = host
         case _ where name == "onboarding" || name.hasPrefix("onboarding-"):
-            // onboarding (welcome), onboarding-model, -share, -permissions, -voice, -modes, -try
+            // onboarding (agent), onboarding-share, -permissions, -voice, -practice (old names still work)
             let step = OnboardingRender.step(named: String(name.dropFirst("onboarding".count).drop { $0 == "-" }))
             w = AppWindows.make("onboarding", state: state)
             w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, flow: .walked(to: step)))

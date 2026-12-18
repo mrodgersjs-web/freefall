@@ -556,7 +556,13 @@ def cmd_update(args) -> int:
     if as_json:
         print(json.dumps(out, sort_keys=True))
     else:
-        print(out.get("error") or out.get("message") or _sentence(out))
+        message = out.get("error") or out.get("message") or _sentence(out)
+        try:
+            print(message)
+        except UnicodeEncodeError:
+            # A Windows pipe may not represent every character in the download path.
+            encoding = sys.stdout.encoding
+            print(message.encode(encoding, errors="backslashreplace").decode(encoding))
     return 1 if out["status"] == "error" else 0
 
 

@@ -45,10 +45,14 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
+    # For about 2 s after an act, changed frames (mostly small crops) go out
+    # faster so the model sees the result; keep_images bounds what stays billed.
+    burst_fps = 2.5
     audio_rate = 24_000
     prefers_crops = True
     keep_images = 2
     vendor = "openai"
+    function_call_event = "response.output_item.done"
 
     def __init__(
         self,
@@ -205,7 +209,12 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("activity", active=True)
             elif kind == "input_audio_buffer.speech_stopped":
                 yield LiveEvent("activity", active=False)
-            elif kind == "response.function_call_arguments.done":
+            elif kind == self.function_call_event:
+                if kind == "response.output_item.done":
+                    # The argument stream can end even when the call is interrupted.
+                    ev = ev.get("item") or {}
+                    if ev.get("type") != "function_call" or ev.get("status") != "completed":
+                        continue
                 try:
                     args = json.loads(ev.get("arguments") or "{}")
                 except ValueError:

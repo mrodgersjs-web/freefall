@@ -28,6 +28,7 @@ from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 
+from brain_host import as_brain_host
 from test_elements import FIELD, RESULT, SEARCH, SEND, W, H, payload, table
 from test_server import frame, send, until
 from ws_test_server import socket_dir, ws_connection
@@ -195,7 +196,8 @@ def test_legacy_lines_go_to_every_client():
 def test_feedback_lines():
     assert "cleared your drawings" in draw.feedback_line("cleared")
     assert "@save" in draw.feedback_line("moved", ["save"], "client") and "look again" in draw.feedback_line("moved")
-    assert "dismissed @a" in draw.feedback_line("dismissed", ["a"])
+    assert draw.feedback_line("dismissed", ["a"]) == "The user dismissed @a. Do not draw it again unless asked."
+    assert draw.feedback_line("dismissed", ["a"], "client") == "The client removed @a."
     assert "paused" in draw.feedback_line("paused")
 
 
@@ -327,6 +329,7 @@ async def answer_all(ws, n, results=None):
 
 
 def test_guide_answers_in_writing_and_draws(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(
         script=[
             'answer "## Search\\n1. Type in the field\\n2. Click Search"\nstep 1 #1 "Type"\nbox #2 "Then this" @go\nclick 30 20\n'
@@ -358,6 +361,7 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
 
 
 def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=['box 4 10 80 16 "Here"\ncircle 40 18 12\nsay "done"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
@@ -374,6 +378,7 @@ def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
 
 
 def test_a_refused_drawing_does_not_stop_the_run(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=['box 4 10 80 16 "Password"\nbox 4 40 20 20\nsay "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
@@ -390,6 +395,7 @@ def test_a_refused_drawing_does_not_stop_the_run(monkeypatch):
 
 
 def test_over_the_limit_lines_never_reach_the_client(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=["".join(f"box 1 1 5 5 @k{i} keep\n" for i in range(10)) + 'say "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
@@ -408,6 +414,7 @@ async def draw_event(ws, **data):
 
 
 def test_draw_events_become_feedback(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=["box 4 10 80 16 @a keep\ninspect 0 0 10 10\n", 'say "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 

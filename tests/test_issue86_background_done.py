@@ -8,6 +8,7 @@ from freefall.brain.loop import global_shortcut, same_app
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 
+from brain_host import as_brain_host
 from test_brain import make
 
 
@@ -34,7 +35,8 @@ def test_global_shortcuts_are_recognised_per_platform():
     assert not global_shortcut(parse_line('type "cmd+space"', width=100, height=100), "macos")
 
 
-def test_background_refusal_on_windows_does_not_suggest_open():
+def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
     scripts = ['press alt+tab\ndone "switched"\n', 'click 10 10\ndone "ok"\n']
     brain, provider, backend, _ = make(
         scripts,
@@ -51,7 +53,8 @@ def test_background_refusal_on_windows_does_not_suggest_open():
     assert "open" not in refusal.split("refused:")[1]
 
 
-def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn():
+def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     scripts = [
         'press cmd+space\ntype "Google Chrome"\npress return\ndone "Opened Google Chrome."\n',
         'open "Google Chrome"\ndone "Opened Google Chrome."\n',
@@ -105,7 +108,8 @@ def test_done_after_open_is_refused_while_another_app_is_in_front():
     assert '"Google Chrome" is not in front (the frontmost app is "Safari")' in ctx2
 
 
-def test_background_done_after_open_is_not_checked_against_the_front_app():
+def test_background_done_after_open_is_not_checked_against_the_front_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     # Background opens the app without bringing it forward: the user's own app
     # stays in front, and that must not fail the task or keep it acting.
     decider = FakeDecider({"risk": 0, "step_done": 0.95})

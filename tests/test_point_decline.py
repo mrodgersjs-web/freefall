@@ -52,7 +52,8 @@ def test_declined_point_line_then_return():
     result = asyncio.run(brain.run("clear it"))
     assert asked == ['type "delete all my files"'], asked
     assert backend.posted == [], "Return was posted after the user declined the point line"
-    assert result.status == "stopped" and "denied or failed" in result.summary
+    # The declined `type` stops the run itself (public #296) before the point does.
+    assert result.status == "stopped" and "denied" in result.summary
 
 
 @pytest.mark.parametrize("after", ["click 640 400", "press tab", 'type "ok"'])
@@ -77,6 +78,40 @@ def test_a_failed_point_line_stops_the_run():
     result = asyncio.run(brain.run("search"))
     assert backend.posted == [], [e.describe() for e in backend.posted]
     assert result.status == "stopped"
+
+
+class SwallowingPointer(ScriptedPointer):
+    """Like Dexter's sender: an exception from dispatch ends the point
+    quietly instead of reaching the brain."""
+
+    async def point(self, instruction, *, frames, dispatch, should_stop, stop_after_press=False):
+        try:
+            return await super().point(
+                instruction,
+                frames=frames,
+                dispatch=dispatch,
+                should_stop=should_stop,
+                stop_after_press=stop_after_press,
+            )
+        except Exception as exc:
+            return PointResult("error", str(exc), lines=self.lines)
+
+
+def test_a_point_line_that_raises_stops_the_run():
+    # The exception used to skip the stop, and the next line ran.
+    brain, backend, asked = _brain('point "the search field"\nclick 640 400\ndone "x"\n', ["click 100 100"])
+    brain.pointer = SwallowingPointer(["click 100 100"])
+    run = brain.executor.execute
+
+    async def execute(cmd, frame):
+        if cmd.raw == "click 100 100":
+            raise RuntimeError("backend went away")
+        return await run(cmd, frame)
+
+    brain.executor.execute = execute
+    result = asyncio.run(brain.run("search"))
+    assert backend.posted == [], [e.describe() for e in backend.posted]
+    assert result.status == "stopped" and "failed with an error" in result.summary
 
 
 def test_an_approved_point_line_lets_the_run_go_on():

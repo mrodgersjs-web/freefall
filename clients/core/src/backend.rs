@@ -17,6 +17,11 @@ pub struct Frame {
 }
 
 pub trait Capture {
+    /// Re-read the display layout before bounds are used for a frame
+    /// (#748). Default: no-op for backends that already read live
+    /// coordinates (X11) or cannot change (portal snapshots). The session
+    /// calls this at the top of every capture cycle.
+    fn refresh(&mut self) {}
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
@@ -68,6 +73,13 @@ pub trait Input {
     /// releases before returning the error.
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    /// Let go as a stop does (Esc twice, takeover, a failed post, exit): a
+    /// held mouse button first goes back to where it went down
+    /// (`Held::let_go_events`), so the control it was dragged onto does not
+    /// fire. Backends that hold a button override it.
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_all()
     }
 }
 

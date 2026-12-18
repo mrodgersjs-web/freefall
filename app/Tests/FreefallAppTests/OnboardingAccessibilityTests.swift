@@ -44,7 +44,9 @@ func onboardingState() -> AppState {
     store.removePersistentDomain(forName: suite)
     let s = AppState(store: store)
     s.keyIsSaved = { _ in false }
-    s.chatgptSignIn = .missing  // no `codex` process in tests
+    s.chatgptSignIn = .chatgpt  // no `codex` process in tests
+    s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]  // no CLI runs in tests
+    s.speechModel = ""
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
     s.captureMode = .screen
@@ -62,7 +64,11 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
     OBAccessibilityLog.entries = []
     OBAccessibilityLog.recording = true
     defer { OBAccessibilityLog.recording = false }
-    let r = ImageRenderer(content: OnboardingView(state: state, flow: .walked(to: step)).environment(\.onboardingStatic, true))
+    var install = SpeechInstall()  // no brain is asked in tests
+    for m in LocalSpeechModel.all { install.status(line: "\(m.id) missing") }
+    let r = ImageRenderer(content: OnboardingView(state: state, flow: .walked(to: step), previewGrants: [true, false, false],
+                                                  speechPreview: install)
+        .environment(\.onboardingStatic, true))
     r.scale = 0.25  // only the view bodies matter here, not the pixels
     let image = r.cgImage
     #expect(image != nil, "\(step.name): did not render")
@@ -71,18 +77,18 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = [
-    .welcome: ["Freefall", "Get started"],
-    .model: ["Step 1 of 6: Model", "Pick your model", "ChatGPT plan", "OpenAI key", "Other providers", "Fully local",
-             "OpenAI API key", "Save key", "Model name", "Just looking? Use the Demo model", "Back", "Skip", "Continue"],
-    .share: ["Step 2 of 6: What is sent", "What is sent, and to whom", "Freefall sends your screen",
+    .agent: ["Step 1 of 3: Agent", "Pick your agent", "See it work first: try scroll down", "Signed in on this Mac", "Use ChatGPT", "Check again",
+             "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
+    .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
-    .permissions: ["Let Freefall see, hear and act", "Accessibility: ", "Screen Recording: ", "Microphone: ", "Back", "Continue"],
-    .voice: ["Talk to it", "to talk, in any app", "Speech to text: On this Mac", "Speech to text: Cloud",
-             "Also speak replies", "Reply voice: On this Mac", "Reply voice: OpenAI", "Play a test reply", "Skip", "Continue"],
-    .modes: ["How it works with you", "Background", "Guide", "Private mode", "Press Escape twice to stop everything",
-             "asks first", "Skip", "Continue"],
-    .firstTry: ["Try it safely", "Show me", "Practice: ", "on your screen", "to open Freefall from any app", "Open Freefall at login",
-                "Remember my recent tasks", "Back", "Done"],
+    .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "Accessibility: ", "Screen Recording: ",
+                   "Microphone: ", "Back", "Continue"],
+    .voice: ["Step 3 of 3: Voice", "Talk to it", "to talk, in any app", "Speech to text", "Download Parakeet v3",
+             "Cloud speech to text", "Also speak replies", "Reply voice: On this Mac", "Reply voice: OpenAI",
+             "Play a test reply", "Skip", "Continue"],
+    .practice: ["Practice, optional", "Try it safely", "Show me", "Practice: ", "on your screen", "Mode: Background",
+                "Mode: Guide", "Press Escape twice to stop everything", "asks first", "to open Freefall from any app",
+                "Open Freefall at login", "Remember my recent tasks", "Back", "Done"],
 ]
 
 @MainActor
@@ -117,4 +123,24 @@ let expectedLabels: [OnboardingStep: [String]] = [
     let state = onboardingState()
     let entries = await spoken(.share, state)
     #expect(entries.contains { $0.label == state.disclosureText })
+}
+
+@MainActor
+@Test func theAgentPageOffersSignedInAccountsBeforeManualSetup() async {
+    let state = onboardingState()
+    var labels = await spoken(.agent, state).map(\.label)
+    #expect(labels.contains("Use ChatGPT") && labels.contains("Configure manually"))
+    // Folded while an account is signed in and no key is saved: no key field yet.
+    #expect(!labels.contains("OpenAI API key"))
+    // Nothing signed in: the manual setup is open, with the checked key field.
+    state.agentAccounts = [.codex: .signedOut, .claude: .missing, .antigravity: .timedOut]
+    labels = await spoken(.agent, state).map(\.label)
+    #expect(!labels.contains("Use ChatGPT"))
+    #expect(labels.contains("No signed-in agent found on this Mac. Set one up below."))
+    #expect(labels.contains("OpenAI API key") && labels.contains("Check and save key"))
+    // A Claude sign-in leads to an Anthropic key, never to the Claude plan.
+    state.agentAccounts = [.codex: .missing, .claude: .signedIn, .antigravity: .missing]
+    labels = await spoken(.agent, state).map(\.label)
+    #expect(labels.contains("Add Anthropic key"))
+    #expect(!labels.contains { $0.hasPrefix("Use Claude") })
 }

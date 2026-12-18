@@ -23,6 +23,7 @@ from freefall.audio.utterance import clean_transcript, heard_speech, is_stop
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 
+from brain_host import as_brain_host
 from test_voice_local import offline, whisper  # noqa: F401  (fixtures)
 
 FIX = Path(__file__).parent / "fixtures" / "voice"
@@ -239,6 +240,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
     """Check 1 and 3: the transcript becomes the task, the planner gets it,
     the fixture gets the planned actions, the reply comes back as `say`, and
     nothing leaves the Mac."""
+    as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[f"{lang}_open_type"]
 
     async def body(c, created, planner):
@@ -261,6 +263,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
 
 @pytest.mark.parametrize("lang", ["en", "fr", "ar"])
 def test_spoken_stop_when_idle_plans_nothing(lang, offline, whisper, monkeypatch):  # noqa: F811
+    as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[f"{lang}_stop"]
 
     async def body(c, created, planner):
@@ -277,6 +280,7 @@ def test_spoken_stop_when_idle_plans_nothing(lang, offline, whisper, monkeypatch
 def test_stop_mid_task_stops_before_the_next_command(how, offline, whisper, monkeypatch):  # noqa: F811
     """Check 4: the first command waits for its ack; a spoken "stop" (or Esc
     twice) then ends the task and no later command comes down."""
+    as_brain_host(monkeypatch, "macos")
     lang = how.removeprefix("voice-") if how != "esc" else "en"
     whisper.text = RECORDED[f"{lang}_open_type"]
 
@@ -305,6 +309,7 @@ def test_stop_mid_task_stops_before_the_next_command(how, offline, whisper, monk
 def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisper, monkeypatch):  # noqa: F811
     """Check 5: silence is not even transcribed; a cough's "[gunshot]" plans
     nothing. Both say "No speech heard", and the next request still runs."""
+    as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[name]
 
     async def body(c, created, planner):
@@ -326,6 +331,7 @@ def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisp
 def test_a_very_fast_speaker_does_not_crash_the_session(offline, whisper, monkeypatch):  # noqa: F811
     """Check 5: whisper mishears a 480 wpm request; it is planned like any
     other request (push to talk is addressed to Freefall) and nothing breaks."""
+    as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED["en_fast"]
 
     async def body(c, created, planner):
@@ -342,6 +348,7 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
     """Check 2 offline: with the default cloud speech-to-text the brain says
     the audio goes to OpenAI (doctor, before anything is sent), reports
     voice_local false, and transcribes each request with one call."""
+    as_brain_host(monkeypatch, "macos")
     from freefall.cli import voice_check
 
     posts = []

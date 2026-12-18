@@ -1,7 +1,9 @@
 """Decider contract: bounded, typed judgments answered by a fast backend.
 
-Backends: OpenAI Decisions API (`openai:<model>`), structured output on any
-provider (`structured:<provider spec>`), TypeSafe Jev (`jev:...`), and the
+Backends: OpenAI Decisions API (`openai:<model>`), Google's Gemini Decisions
+API (`gemini-decision[:<model>]`), structured output on any
+provider (`structured:<provider spec>`), TypeSafe Jev (`jev:...`), Nemotron
+Decision on your own server (`nemotron[:<model>]`), and the
 offline `local` heuristic decider in `decide/local.py`.
 
 Adapter convention: each backend module exposes
@@ -27,7 +29,16 @@ __all__ = [
     "step_done",
     "risk",
     "needs_replan",
+    "MalformedDecision",
 ]
+
+
+class MalformedDecision(ValueError):
+    """The backend answered, but with nothing usable: an error status, no
+    JSON, an empty or incomplete answer set, a wrong type or an out-of-range
+    value. Unlike a backend that cannot be reached, this fails closed: the
+    safety gate asks instead of falling back to the offline check. The
+    message never carries the reply body or the URL."""
 
 
 @dataclass

@@ -10,7 +10,7 @@ public final class UserInputTap {
     public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
     /// Every Esc the user presses (not ours): stops speech and clears ink.
     public var onEscape: (() -> Void)?
-    /// Whether commands are in flight (user input interrupts only then).
+    /// Whether the session is planning or running a command the user can interrupt.
     public var agentBusy: () -> Bool = { false }
     public private(set) var arbiter = InputArbiter()
     public private(set) var error: String?
@@ -43,9 +43,18 @@ public final class UserInputTap {
         let isKey = kind == .keyDown || kind == .keyUp || kind == .flagsChanged
         let code = (kind == .keyDown || kind == .keyUp) ? UInt16(event.getIntegerValueField(.keyboardEventKeycode)) : nil
         let p = isKey ? nil : Optional(event.location)
+        let flags = kind == .flagsChanged ? Optional(event.flags.rawValue & modifierMask) : nil
         return ObservedInput(kind: kind, keyCode: code, userData: event.getIntegerValueField(.eventSourceUserData), time: time,
-                             x: p.map { Double($0.x) }, y: p.map { Double($0.y) })
+                             x: p.map { Double($0.x) }, y: p.map { Double($0.y) }, flags: flags)
     }
+
+    /// The device-independent modifier bits: caps lock, shift, control,
+    /// option, command and fn. Side (left/right) and coalescing bits are left
+    /// out, so a remapper's virtual keyboard reporting the same modifiers
+    /// counts as the same state (#371).
+    public static let modifierMask: UInt64 = (CGEventFlags.maskAlphaShift.rawValue | CGEventFlags.maskShift.rawValue
+        | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue | CGEventFlags.maskCommand.rawValue
+        | CGEventFlags.maskSecondaryFn.rawValue)
 
     /// How much pointer motion counts as the user taking over.
     public var tolerance: PointerTolerance = .standard {

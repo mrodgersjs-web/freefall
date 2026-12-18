@@ -3,7 +3,7 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,7 +28,27 @@ fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// Key or button presses and scrolls by the user (not the agent's own
+/// tagged input), counted on the hook thread. Drive mode reads it between
+/// typed characters to stop a long line at once (`keys::TypingWatch`); the
+/// events still go to the session, which decides Esc twice or a takeover.
+static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
+/// no longer be seen, so typing stops).
+pub fn user_input_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    USER_INPUT.load(Ordering::SeqCst)
+}
+
 fn forward(e: Option<UserEvent>) {
+    if let Some(e) = &e
+        && hooks::counts_as_user_input(e)
+    {
+        USER_INPUT.fetch_add(1, Ordering::SeqCst);
+    }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
         && let Some(tx) = guard.as_ref()

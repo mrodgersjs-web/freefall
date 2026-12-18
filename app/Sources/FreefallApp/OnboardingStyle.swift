@@ -295,9 +295,10 @@ struct OBStatusTag: View {
 
 struct OBKeycap: View {
     let text: String
+    var small = false
     var body: some View {
-        Text(text).font(.system(.title3, design: .rounded, weight: .semibold)).foregroundStyle(OB.ink)
-            .padding(.horizontal, 12).frame(minWidth: 44, minHeight: 40)
+        Text(text).font(.system(small ? .callout : .title3, design: .rounded, weight: .semibold)).foregroundStyle(OB.ink)
+            .padding(.horizontal, small ? 7 : 12).frame(minWidth: small ? 32 : 44, minHeight: small ? 26 : 40)
             .background(RoundedRectangle(cornerRadius: 9).fill(OB.surface))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(OB.line, lineWidth: 1))
             .shadow(color: .black.opacity(0.08), radius: 0, y: 2)

@@ -2,18 +2,22 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
+.PHONY: app app-debug app-stable app-adhoc forget-signing brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
 
 help:
-	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh)"
+	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh), signed with a"
+	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
 	@echo "make app-debug   same, with a faster debug build of the app"
-	@echo "make app-stable  same, signed with a local identity so rebuilds keep macOS permissions"
+	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
+	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/Freefall.app"
 	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/Freefall.dmg with the brain inside (scripts/build_dmg.sh)"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
+	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
@@ -23,13 +27,23 @@ help:
 	@echo "make clean       remove .venv and build output"
 
 app:
-	scripts/install.sh
+	FREEFALL_SIGNING=stable scripts/install.sh
 
 app-debug:
-	scripts/install.sh --debug
+	FREEFALL_SIGNING=stable scripts/install.sh --debug
 
-app-stable:
-	FREEFALL_LOCAL_SIGN=1 scripts/install.sh
+# The old name: make app is stable now (public #831).
+app-stable: app
+
+app-adhoc:
+	FREEFALL_SIGNING=adhoc scripts/install.sh
+
+# Removes only what app/scripts/local-identity.sh made. macOS then asks for
+# the permissions again after the next build.
+forget-signing:
+	-security delete-keychain "$(HOME)/Library/Keychains/freefall-signing.keychain-db"
+	rm -f "$(HOME)/Library/Application Support/Freefall/signing-keychain.pass"
+	@echo "Removed the local signing identity. The next make app creates a new one, or use make app-adhoc."
 
 brain-only:
 	scripts/install.sh --brain
@@ -72,7 +86,7 @@ clean:
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -99,6 +113,24 @@ test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
 	app/scripts/test.sh --filter ProtocolSpecTests
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test spec
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-protocol --test spec
+
+# The Rust brain's safety gate against the Python gate's verdicts
+# (the Rust brain plan, phase 1): the fixture still matches the Python gate,
+# and the Rust gate gives the same verdict on every case.
+# Changing the Python gate: regenerate the fixture, run this, and add each
+# case it prints where Python is now stricter to
+# clients/brain/gate/tests/pending_rust.json with your PR number. Safety
+# fixes land in Python first; the entries go when Rust is ported.
+test-gate-parity: venv
+	$(PY) -m pytest -p no:cacheprovider tests/test_gate_parity_fixture.py
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-gate
+	cargo test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
+
+# The Rust brain's line parser against the Python parser, the same way.
+test-lines-parity: venv
+	$(PY) -m pytest -p no:cacheprovider tests/test_lines_parity_fixture.py
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-pycompat -p freefall-lines
 
 test-clients: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS)
@@ -160,40 +192,48 @@ endif
 # Own temp folder: the shared system one is cleaned up by other pytest runs on
 # the same machine, which fails tests at setup.
 PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
-# The public tree's leak scan; the dev repo runs the export check instead (end of file).
-LEAK_SCAN = $(TPY)/python scripts/ci/gate.py leaks
+# These scans only use the standard library. Prefer an existing project
+# interpreter, or the Python 3.11+ selected by the standalone CI job.
+GATE_PY = $(firstword $(wildcard $(PY)) $(wildcard $(TPY)/python) python3)
+LEAK_SCAN = $(GATE_PY) scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-types ci-schema ci-python ci-rust ci-swift ci-security ci-secrets ci-deps ci-workflows ci-leaks
+.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
 ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
 
-tools:
-	@scripts/ci/tools.sh
+CI_TOOLS := tools-python tools-gitleaks tools-actionlint tools-cargo-deny
+.PHONY: $(CI_TOOLS)
+tools: $(CI_TOOLS)
 
-fmt: tools
+$(CI_TOOLS):
+	@scripts/ci/tools.sh $(@:tools-%=%)
+
+fmt: tools-python
 	$(TPY)/ruff check --fix .
 	$(TPY)/ruff format .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all
 
 # Lint: ruff (rules in pyproject.toml), ruff format, cargo fmt; mypy reports only.
-ci-lint: tools venv
+ci-lint: ci-style ci-types
+
+ci-style: tools-python venv
 	$(TPY)/ruff check .
 	$(TPY)/ruff format --check .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all --check
-	@$(MAKE) --no-print-directory ci-types
 
-ci-types: tools venv
+ci-types: tools-python venv
 	@n=$$($(TPY)/mypy --python-executable $(PY) 2>&1 | grep -c ': error:' || true); \
 		echo "mypy (report only, not a gate yet): $$n error(s) in src/"
 
 # The protocol schema is valid JSON Schema and every example in it validates,
 # and the brain's frames match it (tests/test_protocol_spec.py).
 ci-schema: venv
+	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
 
 ci-python: venv
-	@mkdir -p .scratch/coverage
+	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
 	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
 	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
 	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)
@@ -206,22 +246,32 @@ ci-rust: venv
 		echo "missing: rustup target add $(WINDOWS_TARGET) --toolchain $(RUST_TOOLCHAIN)"; exit 1; fi
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
+	# The deny patterns' timing guard (debug builds skip it).
+	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
 
-ci-swift:
+# A bare @State attribute fails to build with the macOS 27 SDK under Command
+# Line Tools (it is a macro there whose plugin ships only with Xcode, #386).
+# Views use @ViewState (app/Sources/*/ViewState.swift) instead. Catches
+# @State, @SwiftUI.State and @State<...>; comment lines are skipped.
+ci-swift-lint:
+	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
+		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
+
+ci-swift: ci-swift-lint
 	@if [ "$$(uname -s)" = Darwin ]; then \
 		swift build --package-path app && app/scripts/test.sh; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
-ci-security: ci-secrets ci-deps ci-workflows ci-leaks
+ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the one reviewed false positive).
-ci-secrets: tools
+# Secrets anywhere in the git history (.gitleaksignore lists the reviewed false positives).
+ci-secrets: tools-gitleaks
 	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
-ci-deps: tools
+ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
@@ -232,11 +282,28 @@ ci-deps: tools
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,
 # actions pinned by commit, read-only token by default, a timeout on every
 # job, no continue-on-error).
-ci-workflows: tools
+ci-workflows: tools-python tools-actionlint
+	@sh scripts/ci/test_tools.sh
 	$(TOOLS_BIN)/actionlint
 	$(TPY)/zizmor --no-progress --min-severity low .github
 	$(TPY)/python scripts/ci/gate.py workflows
 
-ci-leaks: tools venv
+ci-leaks:
 	$(LEAK_SCAN)
+
+# Merge conflict markers in any tracked text file, docs/ included (stdlib only).
+ci-conflicts:
+	$(GATE_PY) scripts/ci/gate.py conflicts
+
+# End of speech to feedback, first action and first written answer, offline:
+# fake model, fixture audio, a simulated FixtureApp, fixed seed.
+# ARGS="--runs 5 --scenario search" for a quick look, ARGS="--replay" for the endpoint only.
+.PHONY: bench-speed
+bench-speed: venv
+	$(PY) scripts/bench_speed.py $(ARGS)
+
+# BENCHMARKS.md, rendered from the raw runs in benchmarks/ (never edit it by hand).
+.PHONY: bench-report
+bench-report: venv
+	$(PY) scripts/bench_report.py
 

@@ -1,4 +1,4 @@
-"""Fourth review of the safety gate (code-keeper on #73 at 63fd16b4), each
+"""Fourth review of the safety gate (on #73 at 63fd16b4), each
 reproduced with the fake planner and a fake decider scoring every action
 low. No real model is called.
 
@@ -101,9 +101,22 @@ def test_a_report_naming_no_command_yet_counts(monkeypatch):
 # ------------------------------------------------ Rust text fields
 @pytest.mark.parametrize("role", ["field", "combobox"])
 def test_a_click_on_a_rust_text_field_names_the_focus(monkeypatch, role):
+    # A browser's address bar (its exact name): its Return loads, and the
+    # named focus lets it run.
+    bar = el(3, role, "Address and search bar", 2, 50, w=60)
+    ran, asked = run(monkeypatch, [bar], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
+    assert asked == [] and "press return" in ran and 'type "Bob Smith"' in ran
+    # A field only labelled "Search": Windows and Linux report no search role,
+    # and a label is no proof, so it asks like a form field.
+    search = el(3, role, "Search", 2, 50, w=60)
+    ran, asked = run(monkeypatch, [search], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
+    assert asked == [f'press return (the focused element is {role} "Search", where Return may send)'], asked
+    # A form field: the focus is named too (not unknown), and Return into it
+    # may submit, so it asks whatever the score (dev #353).
     name = el(3, role, "Name", 2, 50, w=60)
     ran, asked = run(monkeypatch, [name], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
-    assert asked == [] and "press return" in ran and 'type "Bob Smith"' in ran
+    assert asked == [f'press return (the focused element is {role} "Name", where Return may send)'], asked
+    assert 'type "Bob Smith"' in ran and "press return" not in ran
 
 
 # ------------------------------------------------ "orders"

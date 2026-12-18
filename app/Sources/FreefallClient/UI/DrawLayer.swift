@@ -378,7 +378,7 @@ struct CardButton: View {
     let symbol: String
     let help: String
     let action: () -> Void
-    @State private var hover = false
+    @ViewState private var hover = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -434,7 +434,7 @@ struct AnswerCard: View {
     let icon: String?
     let accent: Color
     var onClose: () -> Void = {}
-    @State private var copied = false
+    @ViewState private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

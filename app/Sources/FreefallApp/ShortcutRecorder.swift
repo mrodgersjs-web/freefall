@@ -12,9 +12,9 @@ struct ShortcutRecorder: View {
     var clearable: Bool
     var onSet: (Shortcut?) -> Void
 
-    @State private var recording = false
-    @State private var monitor: Any?
-    @State private var problem: ShortcutRules.Conflict?
+    @ViewState private var recording = false
+    @ViewState private var monitor: Any?
+    @ViewState private var problem: ShortcutRules.Conflict?
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {

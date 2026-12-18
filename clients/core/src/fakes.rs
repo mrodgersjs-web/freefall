@@ -143,8 +143,18 @@ impl Input for FakeInput {
         self.held.borrow().names()
     }
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        let names = self.held.borrow().names();
         let ups = self.held.borrow().release_events();
+        self.release_with(ups)
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let ups = self.held.borrow().let_go_events();
+        self.release_with(ups)
+    }
+}
+
+impl FakeInput {
+    fn release_with(&mut self, ups: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        let names = self.held.borrow().names();
         let mode = self.posted.borrow().last().map(|(m, _)| *m).unwrap_or(Mode::Drive);
         self.posted.borrow_mut().extend(ups.into_iter().map(|e| (mode, e)));
         self.held.borrow_mut().clear();

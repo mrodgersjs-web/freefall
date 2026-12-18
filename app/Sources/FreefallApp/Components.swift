@@ -171,7 +171,10 @@ struct CanopySwitch: ToggleStyle {
                 .animation(Theme.Motion.snappy, value: configuration.isOn)
             }
             .buttonStyle(.plain)
-            .accessibilityValue(configuration.isOn ? "on" : "off")
+        }
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.switch)
         }
     }
 }

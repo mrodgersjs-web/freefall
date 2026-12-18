@@ -6,10 +6,12 @@ same test-only path the end-to-end script uses."""
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -353,6 +355,40 @@ def test_versions():
 
 
 # --------------------------------------------------------------------- CLI
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-8"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_download_reports_a_unicode_path_once(monkeypatch, encoding, as_json):
+    folder = r"D:\李\Téléchargements"
+    path = folder + r"\Freefall-0.3.0-x64.msi"
+    result = {"status": "downloaded", "version": "0.3.0", "path": path}
+    download = Mock(return_value=result)
+    monkeypatch.setattr(update, "download", download)
+    stream = io.BytesIO()
+    stdout = io.TextIOWrapper(stream, encoding=encoding, write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    args = ["update", "download", "--to", folder, "--platform", "windows-x64"]
+    assert main(args + (["--json"] if as_json else [])) == 0
+    download.assert_called_once()
+    output = stream.getvalue().decode(encoding)
+    if as_json:
+        assert json.loads(output) == result
+    else:
+        shown = path.replace("李", r"\u674e") if encoding == "cp1252" else path
+        assert output.splitlines() == [f"Freefall 0.3.0 downloaded and verified: {shown}"]
+
+
+def test_update_failure_keeps_its_exit_code_on_a_windows_pipe(monkeypatch):
+    check = Mock(side_effect=UpdateError("Cannot check 模型"))
+    monkeypatch.setattr(update, "check", check)
+    stream = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(stream, encoding="cp1252", write_through=True))
+
+    assert main(["update", "check"]) == 1
+    check.assert_called_once()
+    assert stream.getvalue().strip() == b"Cannot check \\u6a21\\u578b"
+
+
 def test_cli_check_and_download_json(gh, feed_dir, key, tmp_path, monkeypatch, capsys):
     priv, keys = key
     release(feed_dir, "0.3.0", priv)

@@ -7,7 +7,7 @@ import SwiftUI
 struct ShareConsent: View {
     @ObservedObject var state: AppState
     var accepted: () -> Void
-    @State var apps: [String] = []
+    @ViewState var apps: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

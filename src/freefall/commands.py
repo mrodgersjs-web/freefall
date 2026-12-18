@@ -40,6 +40,7 @@ from typing import Any, Union
 
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
@@ -86,6 +87,13 @@ VERB_ALIASES = {
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
+# Mouse drawing in one turn, enforced by the brain where lines run (not only
+# said in the prompt): at most this many strokes (a `drag` line, or a `hold
+# mouse` ... `release mouse` path), and at most this many `move` points while
+# the button is held. Past either, the rest of the turn is skipped (a release
+# that lets go of a held button still runs) and the model goes on next turn.
+MAX_STROKES_PER_TURN = 6
+MAX_STROKE_POINTS = 40
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
@@ -421,8 +429,11 @@ def parse_line(
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
-        if verb == "open" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-            return bad(f"open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)")
+        if verb == "open":
+            if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+            if error := link_error(text):
+                return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -545,7 +556,7 @@ def parse_line(
 # --------------------------------------------------------------- coordinates
 # How a model writes X and Y. "pixels": screenshot pixels (the grammar's
 # native space). "norm1000": a 0-1000 grid over the screenshot, x then y,
-# which Gemini models use whatever the prompt says. Lines in "norm1000" are
+# used by Gemini and Qwen3-VL. Lines in "norm1000" are
 # validated on the grid, then converted to the frame's pixels (the whole
 # display or the app crop, whichever the frame is) and rewritten, so the
 # safety gate, the logs and the client only ever see pixels.
@@ -696,4 +707,10 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
-    return NORM1000 if "gemini" in model.lower() else PIXELS
+    model = model.lower()
+    # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
+    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
+    name = model.rsplit("/", 1)[-1]
+    if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
+        return NORM1000
+    return NORM1000 if "gemini" in model else PIXELS

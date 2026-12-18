@@ -29,13 +29,15 @@ on one side and not here fails the tests.
 | Python brain | `tests/test_protocol_spec.py`: the events the brain receives and emits match the spec, emitted keyword fields are known, every frame of a fake dry-run session validates, the media header and modes match |
 | Swift client | `tests/test_protocol_spec.py` reads `Protocol.swift` (events, fields, JSON types, what may be null); `ProtocolSpecTests.swift` decodes every example into the Swift types |
 | Rust clients | `clients/core/tests/spec.rs`: events, media header, modes, client payload keys, brain examples parse |
+| Rust brain | `clients/protocol/tests/spec.rs`: every client example decodes for each of its events, every payload accepts all of its schema's properties and rejects unknown ones |
 
-`make test-protocol` runs all three.
+`make test-protocol` runs all four.
 
 ## Changing the protocol
 
 1. Edit the schema first, with an example for any new payload.
-2. Update the brain, the Swift client and `clients/core/src/protocol.rs`.
+2. Update the brain, the Swift client and `clients/protocol/src/` (`lib.rs`
+   for the clients, `brain.rs` for what the brain receives).
 3. `make test-protocol`. A new optional field keeps v1; removing or renaming a
    field, or changing what a field means, needs v2 at a new path.
 
@@ -58,3 +60,28 @@ on one side and not here fails the tests.
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
+
+## Saved routines
+
+A client that owns local routines advertises `routines` in `session.create`.
+Wait for `session.created.routines == true` before sending `routines.set`.
+That message replaces the named plans in this session only. An empty list
+clears them. Registration never starts a task or reads another client's files.
+
+In Private mode, the last `task.updated` for a successful, user-started
+planner task can include a `routine` candidate. Offer it for review before
+saving. A done status alone is insufficient. Each step names a role and
+label, or explicitly returns control to the planner. A search step references
+a one-based word in the original request. No element numbers, coordinates,
+field values or raw typing commands belong in a routine. A single left click
+can become a press on the named element under it. For other gestures the
+element, when known, is only a hint for the planner.
+
+The user can type or say `run <name>` in the same target app. An explicit Run
+button sets `input.text.append.routine_only` to reject a missing routine
+instead of treating the stale name as a new request. A unique,
+enabled target in the current table goes through normal safety checks,
+confirmation and client acknowledgment. An unresolved step passes the
+original request and progress to the configured planner. A denial, a stop
+or an uncertain acknowledgment ends the run. Guide never acts. Clients
+without this capability keep the ordinary task flow.

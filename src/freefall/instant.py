@@ -6,6 +6,11 @@
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
+    find | open the find bar | go back | go forward | reload | new tab | undo
+    (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
+                               -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
+                                  (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
+                                  all but undo only in a known browser (is_browser)
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -25,11 +30,14 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
+from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
+from .open_links import instant_link, link_error
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -46,6 +54,9 @@ _TASKY = re.compile(
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+# For trailing words (also app, folder and key below), match only the last
+# separator and strip the rest. On a miss, \s+ retries at every space in a run.
+_PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -61,7 +72,88 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
-_CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
+_CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
+# Common app shortcuts, English and Spanish, by exact phrasing only: anything
+# longer ("find Jev on this page", "go back to the inbox") goes to the model.
+# Each is one key chord, so nothing is typed and no text field is involved.
+_SHORTCUT_PHRASES = {
+    "find": (
+        r"find|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|(?:open|show)\s+(?:the\s+)?find(?:\s+bar)?"
+        r"|search\s+(?:on\s+)?(?:this|the)\s+page"
+        r"|abr[ea]\s+(?:la\s+)?barra\s+de\s+b[uú]squeda|buscar\s+en\s+(?:la|esta)\s+p[aá]gina"
+    ),
+    "back": r"(?:go\s+)?back|go\s+back\s+a\s+page|(?:ir\s+)?atr[aá]s|vuelve\s+atr[aá]s|volver(?:\s+atr[aá]s)?|regresar",
+    "forward": r"go\s+forward|(?:ir\s+)?adelante|avanzar",  # a bare "forward" could mean an email
+    "reload": (
+        r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?"
+        r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
+    ),
+    "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
+}
+_SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
+# These keys mean something else outside a browser: cmd+r is Run in Xcode and
+# Reply in Mail, cmd+[ outdents in code editors, cmd+t opens the Fonts panel
+# in Mail, cmd+f finds in the source, not on a page. They run locally only
+# when the app input goes to is a known browser; anywhere else (or when the
+# brain does not know the app) the phrase goes to the model. Undo is global.
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+# Browser app names as the clients report them (macOS localizedName, the
+# Windows and Linux target's name), lowercased, without ".exe".
+_BROWSER_NAMES = frozenset(
+    {
+        "chrome",
+        "msedge",
+        "edge",
+        "arc",
+        "orion",
+        "zen",
+        "zen browser",
+        "duckduckgo",
+        "librewolf",
+        "tor browser",
+        "mullvad browser",
+        "waterfox",
+        "floorp",
+        "vivaldi",
+        "sigmaos",
+        "dia",
+        "comet",
+        "thorium",
+        "yandex",
+        "whale",
+        "naver whale",
+        "epiphany",
+        "gnome web",
+        "konqueror",
+    }
+)
+# Families with channels and editions: "Google Chrome Canary", "Firefox
+# Developer Edition", "Safari Technology Preview", "Microsoft Edge Beta".
+_BROWSER_FAMILY = re.compile(
+    r"^(?:google\s+chrome|chromium|microsoft\s+edge|mozilla\s+firefox|firefox|safari|brave(?:\s+browser)?|opera)"
+    r"(?:\s.*)?$"
+)
+
+
+def is_browser(app: str | None) -> bool:
+    """True when `app` (a reported or target app name) is a known web browser."""
+    if not isinstance(app, str):
+        return False
+    name = re.sub(r"\.exe$", "", app.strip().lower()).strip()
+    return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
+
+
+def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
+    mac = resolve_platform(platform) == "macos"
+    if name == "back":
+        return ("cmd", "[") if mac else ("alt", "left")
+    if name == "forward":
+        return ("cmd", "]") if mac else ("alt", "right")
+    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    return ("cmd" if mac else "control", key)
+
+
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
@@ -86,13 +178,6 @@ class Intent:
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
 
 
-def _clean(text: str) -> str:
-    s = text.strip().replace("’", "'")
-    s = _POLITE.sub("", s)
-    s = re.sub(r",?\s+please[.!]*$", "", s, flags=re.I)
-    return s.rstrip(" .!").strip()
-
-
 def _quoted(s: str) -> str | None:
     s = s.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“":
@@ -108,22 +193,73 @@ def match(
     last_scroll: tuple[float, int, int] | None = None,
     now: float | None = None,
     platform: str | None = None,
+    app: str | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
     session; "again" and "a little more" match only within 15 s of it.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
+    `app` is the app input goes to (the target app, else the frontmost app
+    the client reports; None: unknown). Find, back, forward, reload and new
+    tab match only when it is a known browser (BROWSER_ONLY).
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
-    s = _clean(text)
+    # Do this before stripping sentence punctuation: a final dot or ! may
+    # belong to the address. Keep multi-part requests on the planner path.
+    request = _POLITE.sub("", text.strip())
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
+    if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
+        rest = match_open[1]
+        quoted = _quoted(rest)
+        if quoted is not None or not any(c.isspace() for c in rest):
+            link = instant_link(quoted or rest)
+            # A dictated sentence ends in a full stop: "Open Amazon.com."
+            # Retry an unquoted bare name without one trailing period, and
+            # keep the result only when it is an https link to a host with a
+            # real TLD. Quoted addresses and anything with a path, query or
+            # fragment keep the period, which may belong to the address.
+            # App names win: "Notes." and "Safari.app." are no host, so they
+            # stay app names below. The retry runs before accepting a
+            # scheme-like reading ("example.org:8443." reads as a scheme).
+            if (
+                quoted is None
+                and rest.endswith(".")
+                and not any(c in rest for c in "/#?")
+                and (link is None or not link.startswith("https://"))
+            ):
+                retry = instant_link(rest[:-1])
+                if retry is not None and retry.startswith("https://"):
+                    link = retry
+            if link:
+                return Intent("open", text=link)
+    s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
     low = s.lower()
-    verb, _, rest = s.partition(" ")
-    verb = verb.lower()
-    rest = rest.strip()
+    # Split the verb on any whitespace run, not just a literal space: pasted
+    # or dictated text may carry a tab or nonbreaking space after the verb
+    # ("press\tcmd+t"), which must not send the command to the model (#422).
+    verb_match = re.match(r"^(\S+)(?:\s+(.*))?$", s, re.S)
+    if verb_match is None:
+        return None
+    verb = verb_match.group(1).lower()
+    rest = (verb_match.group(2) or "").strip()
+
+    # Quoted words are text to act on, never a shortcut ("search 'undo'").
+    if not any(q in s for q in "\"'“”‘«»"):
+        # Dictation and some keyboards send decomposed accents ("atra" plus a
+        # combining acute), which the phrases below never match. Normalise
+        # only this copy: the text that gets typed must stay as it was sent.
+        m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
+        if m and m.lastgroup:
+            if m.lastgroup in BROWSER_ONLY and not is_browser(app):
+                # Not here, and not as anything else either: "open the find
+                # bar" must not become `open "find bar"`.
+                return None
+            return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
 
     if verb == "type" and rest:
         q = _quoted(rest)
@@ -141,8 +277,8 @@ def match(
 
     if verb == "open" and rest:
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        name = re.sub(r"\s+(app|application)$", "", name, flags=re.I).strip()
-        name = re.sub(r"\s+folder$", "", name, flags=re.I).strip()
+        name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+        name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
         if (
             not name
             or len(name) > MAX_OPEN_CHARS
@@ -203,7 +339,7 @@ def match(
 
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
-        chord = re.sub(r"\s+(key|keys)$", "", chord, flags=re.I).strip()
+        chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
         words = chord.replace("+", " ").split()
         if not words or len(words) > 5:
             return None
@@ -214,10 +350,10 @@ def match(
 
     m = _CLICK.match(low)
     if m:
-        word = m.group(1).replace("-", "").replace(" ", "")
-        if word == "doubleclick":
+        modifier = m.group(1)
+        if modifier == "double":
             return Intent("click", count=2)
-        if word == "rightclick":
+        if modifier == "right":
             return Intent("click", button="right")
         return Intent("click")
 
@@ -262,6 +398,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":
+        if error := link_error(intent.text):
+            raise InstantError(error)
+        if len(intent.text) > MAX_LINK_CHARS:
+            raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]
     if k == "click":
         if pointer is None:

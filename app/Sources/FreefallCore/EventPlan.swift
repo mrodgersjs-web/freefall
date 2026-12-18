@@ -191,10 +191,18 @@ public enum EventPlanner {
     }
 
     /// Release everything held: mouse button first, then keys in reverse press order.
-    public static func releaseAll(_ held: inout HeldState) -> [OSEvent] {
+    /// `at` (global points) is where the button went down: the button is
+    /// dragged back there and let go there, since a button fires where it is
+    /// released. Without it the button goes up wherever the pointer is.
+    public static func releaseAll(_ held: inout HeldState, at: (x: Double, y: Double)? = nil) -> [OSEvent] {
         var evs: [OSEvent] = []
         if let b = held.button {
-            evs.append(OSEvent(.mouseUp, button: b))
+            if let p = at {
+                evs.append(OSEvent(.mouseDrag, x: p.x, y: p.y, button: b, flags: held.flags))
+                evs.append(OSEvent(.mouseUp, x: p.x, y: p.y, button: b, flags: held.flags))
+            } else {
+                evs.append(OSEvent(.mouseUp, button: b))
+            }
             held.button = nil
         }
         while let k = held.keys.popLast() {

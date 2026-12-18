@@ -6,8 +6,9 @@
 //! Also: a full-screen frame, and the hooks seeing Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
-//! FREEFALL_WINDOWS_E2E=1 (CI sets it) and FREEFALL_PYTHON points at a Python
-//! with the brain installed. Elsewhere they return at once.
+//! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once. With
+//! it set, the Private-mode test needs FREEFALL_PYTHON pointing at a Python
+//! with the brain installed, and fails without it rather than skipping.
 #![cfg(windows)]
 
 use std::cell::RefCell;
@@ -64,11 +65,12 @@ fn lines(child: &mut Child) -> Receiver<String> {
 }
 
 /// The real brain with the scripted fake model, reading its replies from `script`.
-fn brain(script: &PathBuf) -> Option<(Proc, String)> {
-    let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
-        eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
-        return None;
-    };
+/// Only called once `enabled()`: with FREEFALL_WINDOWS_E2E=1 a missing
+/// FREEFALL_PYTHON fails the test, so a CI step without it cannot pass by
+/// skipping.
+fn brain(script: &PathBuf) -> (Proc, String) {
+    let python = std::env::var("FREEFALL_PYTHON")
+        .expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON: a Python with the brain installed");
     let root = repo();
     let data = root.join(".scratch").join("fake-brain-windows");
     std::fs::create_dir_all(&data).unwrap();
@@ -96,7 +98,7 @@ fn brain(script: &PathBuf) -> Option<(Proc, String)> {
         .strip_prefix("PORT ")
         .unwrap_or_else(|| panic!("fake brain said {line:?}"))
         .to_string();
-    Some((Proc(child), format!("ws://127.0.0.1:{port}/v1/session")))
+    (Proc(child), format!("ws://127.0.0.1:{port}/v1/session"))
 }
 
 struct Fixture {
@@ -187,7 +189,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     let script = repo().join(".scratch").join("windows-e2e-script.txt");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
-    let Some((_brain, url)) = brain(&script) else { return };
+    let (_brain, url) = brain(&script);
     win::init().unwrap();
     let fx = fixture();
 
@@ -201,7 +203,9 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     };
     assert_eq!(target.pid, fx.pid);
 
-    let mut b = win::backends(Some(target)).unwrap();
+    // A Background session: focus-stealing UIA actions are refused (#747);
+    // typing (SetValue) and pressing (Invoke) still run.
+    let mut b = win::backends(Some(target), true).unwrap();
     let trees = Rc::new(RefCell::new(Vec::new()));
     let reads = Rc::new(RefCell::new(Vec::new()));
     let frames = Rc::new(RefCell::new(Vec::new()));
@@ -311,7 +315,7 @@ fn full_screen_capture_sends_the_primary_display() {
     // Each step is logged first, so a crash in native code names its call.
     eprintln!("capture e2e: backends");
     win::init().unwrap();
-    let mut b = win::backends(None).unwrap();
+    let mut b = win::backends(None, false).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
     eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
@@ -385,7 +389,7 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
         }
     };
     assert_eq!(target.pid, fx.pid);
-    let mut b = win::backends(Some(target)).unwrap();
+    let mut b = win::backends(Some(target), false).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
 

@@ -63,6 +63,12 @@ pub mod property {
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const CLASS_NAME: i32 = 30012;
+    /// WindowPattern.IsModal.
+    pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// Windows 10 1809 and later; added to the cache request when the
+    /// system knows it (an older one refuses the id).
+    pub const IS_DIALOG: i32 = 30174;
 
     pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
@@ -74,6 +80,22 @@ pub mod property {
         HELP_TEXT,
         IS_PASSWORD,
     ];
+
+    /// Cached too, each only when the system accepts it: they tell a dialog
+    /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
+    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+}
+
+/// The window class of a classic Win32 dialog box (MessageBox, the common
+/// dialogs, DialogBox).
+pub const DIALOG_CLASS: &str = "#32770";
+
+/// A dialog or alert: UIA's IsDialog (set by apps and browsers for
+/// role="dialog" and role="alertdialog"), a modal window (WindowPattern
+/// IsModal), or a classic Win32 dialog box window. Its name and text are the
+/// `dialog` of every element in it.
+pub fn is_dialog(e: &UiaElement) -> bool {
+    e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
 }
 
 /// Longest field value put in an element table.
@@ -121,6 +143,12 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// UIA_ClassNamePropertyId.
+    pub class_name: String,
+    /// UIA_IsDialogPropertyId.
+    pub is_dialog: bool,
+    /// UIA_WindowIsModalPropertyId.
+    pub is_modal: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -146,6 +174,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
+        dialog: !e.is_password && is_dialog(e),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -236,10 +265,28 @@ impl UiaAct {
 
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
-/// typed text is appended to it.
-pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>) -> Result<UiaAct, String> {
+/// typed text is appended to it. `background` is the session mode: in
+/// Background mode the client must not steal foreground focus (#747), so
+/// actions whose whole point is focusing are refused with a recoverable
+/// `background_focus` error the planner can work around (invoke by
+/// coordinate, or switch modes). Invoke/SetValue still run: refusing
+/// them would break background element work entirely, and whether the
+/// target window incidentally activates is the app's doing, reported
+/// honestly in the issue thread for the maintainer's call.
+pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
         return Err("bad_command: secure text fields are never read or typed by element".into());
+    }
+    if background {
+        let wants_focus = match action {
+            AxAction::Focus => true,
+            // Press on a field plans to Focus (below): same refusal.
+            AxAction::Press => matches!(role(e.control_type), "field" | "combobox" | "document"),
+            AxAction::Insert(_) => false,
+        };
+        if wants_focus {
+            return Err("background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode".into());
+        }
     }
     let p = e.patterns;
     let field = matches!(role(e.control_type), "field" | "combobox" | "document");
@@ -254,7 +301,10 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>) -> Res
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
-        AxAction::Insert(text) if p.value => UiaAct::SetValue(format!("{}{text}", current.unwrap_or_default())),
+        AxAction::Insert(text) if p.value => {
+            let current = current.ok_or("bad_command: could not read the current field value")?;
+            UiaAct::SetValue(format!("{current}{text}"))
+        }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
     })
 }
@@ -307,6 +357,62 @@ mod tests {
         assert_eq!(names, vec![("field", "User".to_string()), ("button", "OK".to_string())]);
         assert_eq!(role(control::SPLIT_BUTTON), "button");
         assert_eq!(role(12345), "group");
+    }
+
+    #[test]
+    fn a_button_in_a_dialog_carries_its_text() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        type Mark = fn(&mut UiaElement);
+        let dialogs: [(&str, Mark); 4] = [
+            ("IsDialog", |d| d.is_dialog = true),
+            ("modal window", |d| d.is_modal = true),
+            ("Win32 dialog box", |d| d.class_name = DIALOG_CLASS.into()),
+            ("pane with IsDialog (a web dialog)", |d| {
+                d.control_type = 50033; // Pane
+                d.is_dialog = true;
+            }),
+        ];
+        for (what, mark) in dialogs {
+            let mut d = el(control::WINDOW, "Delete report?", [50, 50, 300, 200]);
+            mark(&mut d);
+            d.children = vec![
+                el(control::TEXT, "This cannot be undone.", [60, 60, 200, 20]),
+                el(control::BUTTON, "OK", [60, 150, 50, 20]),
+            ];
+            let mut main = el(control::WINDOW, "Reports", [0, 0, 400, 300]);
+            main.children = vec![el(control::BUTTON, "New", [10, 10, 50, 20]), d];
+            let (table, _) = element_table(&[to_ax(&main, &start)], me, [400, 300]);
+            let dialog = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                dialog("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{what}"
+            );
+            assert_eq!(dialog("New"), None, "{what}: outside the dialog");
+        }
+        // An ordinary window, and a pane that only has the dialog class name, are not dialogs.
+        let mut pane = el(50033, "x", [0, 0, 1, 1]);
+        pane.class_name = DIALOG_CLASS.into();
+        assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
     }
 
     #[test]
@@ -402,25 +508,32 @@ mod tests {
     fn actions_pick_a_pattern_without_the_pointer() {
         let (window, _) = fixture();
         let [pw, field, button] = [&window.children[0], &window.children[1], &window.children[2]];
-        assert_eq!(plan_act(button, &AxAction::Press, None).unwrap(), UiaAct::Invoke);
-        assert_eq!(plan_act(button, &AxAction::Focus, None).unwrap().via(), "ax-focus");
-        assert!(plan_act(button, &AxAction::Insert("x".into()), None).is_err());
-        assert_eq!(plan_act(field, &AxAction::Press, None).unwrap(), UiaAct::Focus);
-        let set = plan_act(field, &AxAction::Insert("lo".into()), Some("hel")).unwrap();
+        assert_eq!(plan_act(button, &AxAction::Press, None, false).unwrap(), UiaAct::Invoke);
+        assert_eq!(
+            plan_act(button, &AxAction::Focus, None, false).unwrap().via(),
+            "ax-focus"
+        );
+        assert!(plan_act(button, &AxAction::Insert("x".into()), None, false).is_err());
+        assert_eq!(plan_act(field, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
+        let insert = AxAction::Insert("lo".into());
+        let set = plan_act(field, &insert, Some("hel"), false).unwrap();
         assert_eq!((set.via(), set), ("ax-value", UiaAct::SetValue("hello".into())));
-        assert!(plan_act(pw, &AxAction::Insert("secret".into()), None).is_err());
-        assert!(plan_act(pw, &AxAction::Press, None).is_err());
+        let empty = plan_act(field, &insert, Some(""), false).unwrap();
+        assert_eq!(empty, UiaAct::SetValue("lo".into()));
+        assert!(plan_act(field, &insert, None, false).is_err());
+        assert!(plan_act(pw, &AxAction::Insert("secret".into()), None, false).is_err());
+        assert!(plan_act(pw, &AxAction::Press, None, false).is_err());
         let mut check = UiaElement {
             control_type: control::CHECK_BOX,
             ..Default::default()
         };
         check.patterns.toggle = true;
-        assert_eq!(plan_act(&check, &AxAction::Press, None).unwrap(), UiaAct::Toggle);
+        assert_eq!(plan_act(&check, &AxAction::Press, None, false).unwrap(), UiaAct::Toggle);
         let text = UiaElement {
             control_type: control::TEXT,
             ..Default::default()
         };
-        assert!(plan_act(&text, &AxAction::Press, None).is_err());
+        assert!(plan_act(&text, &AxAction::Press, None, false).is_err());
     }
 
     #[test]
@@ -431,17 +544,20 @@ mod tests {
             ..Default::default()
         };
         legacy.patterns.default_action = true;
-        let act = plan_act(&legacy, &AxAction::Press, None).unwrap();
+        let act = plan_act(&legacy, &AxAction::Press, None, false).unwrap();
         assert_eq!((act.via(), act), ("ax-press", UiaAct::DefaultAction));
         // A modern pattern always wins; a text field is still focused, not "pressed".
         legacy.patterns.invoke = true;
-        assert_eq!(plan_act(&legacy, &AxAction::Press, None).unwrap(), UiaAct::Invoke);
+        assert_eq!(
+            plan_act(&legacy, &AxAction::Press, None, false).unwrap(),
+            UiaAct::Invoke
+        );
         let mut field = UiaElement {
             control_type: control::EDIT,
             ..Default::default()
         };
         field.patterns.default_action = true;
-        assert_eq!(plan_act(&field, &AxAction::Press, None).unwrap(), UiaAct::Focus);
+        assert_eq!(plan_act(&field, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
         // Never on a password field, and never for typing.
         let mut pw = UiaElement {
             control_type: control::EDIT,
@@ -449,13 +565,13 @@ mod tests {
             ..Default::default()
         };
         pw.patterns.default_action = true;
-        assert!(plan_act(&pw, &AxAction::Press, None).is_err());
+        assert!(plan_act(&pw, &AxAction::Press, None, false).is_err());
         let mut other = UiaElement {
             control_type: control::BUTTON,
             ..Default::default()
         };
         other.patterns.default_action = true;
-        assert!(plan_act(&other, &AxAction::Insert("x".into()), None).is_err());
+        assert!(plan_act(&other, &AxAction::Insert("x".into()), None, false).is_err());
     }
 
     #[test]
@@ -467,8 +583,41 @@ mod tests {
         assert!(!reads_value(control::DOCUMENT, false, false), "documents can be huge");
         assert_eq!(clip_value(&"x".repeat(500)).len(), MAX_VALUE_CHARS);
         assert!(
-            !property::CACHED.contains(&30045),
+            !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+    #[test]
+    fn background_refuses_focus_stealing_actions() {
+        // #747: in Background mode, Focus and Press-on-a-field (which plans
+        // to Focus) would steal the foreground window. Refuse recoverably.
+        let button = UiaElement {
+            control_type: control::BUTTON,
+            patterns: Patterns {
+                invoke: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let field = UiaElement {
+            control_type: control::EDIT,
+            patterns: Patterns {
+                value: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = plan_act(&button, &AxAction::Focus, None, true).unwrap_err();
+        assert!(err.starts_with("background_focus"), "{err}");
+        let err = plan_act(&field, &AxAction::Press, None, true).unwrap_err();
+        assert!(err.starts_with("background_focus"), "{err}");
+        // Invoke and SetValue still run in Background.
+        assert_eq!(plan_act(&button, &AxAction::Press, None, true).unwrap(), UiaAct::Invoke);
+        assert!(matches!(
+            plan_act(&field, &AxAction::Insert("x".into()), Some(""), true).unwrap(),
+            UiaAct::SetValue(_)
+        ));
+        // Drive mode (background=false) keeps Focus.
+        assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
     }
 }

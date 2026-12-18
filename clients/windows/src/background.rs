@@ -92,14 +92,18 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
             }
             PlannedEvent::Scroll { dx, dy } => {
                 let (x, y) = at.ok_or("bad_command: no point for the scroll")?;
-                // Same signs as drive mode's SendInput records (keys::records).
-                for (msg, lines) in [(WM_MOUSEWHEEL, *dy), (WM_MOUSEHWHEEL, -*dx)] {
-                    if lines == 0 {
-                        continue;
+                // Same units and signs as drive mode's SendInput records (keys::records).
+                let (Some(up), Some(left)) = (keys::wheel_units(*dy), keys::wheel_units(*dx)) else {
+                    return Err("scroll distance exceeds the Windows wheel range".into());
+                };
+                // i16::MIN has no positive twin: refused like any distance out of range.
+                let right = left
+                    .checked_neg()
+                    .ok_or("scroll distance exceeds the Windows wheel range")?;
+                for (msg, delta) in [(WM_MOUSEWHEEL, up), (WM_MOUSEHWHEEL, right)] {
+                    if delta != 0 {
+                        out.push(Msg::Wheel { msg, x, y, delta });
                     }
-                    let delta = lines * keys::WHEEL_DELTA;
-                    let delta = i16::try_from(delta).map_err(|_| "scroll distance exceeds the Windows wheel range")?;
-                    out.push(Msg::Wheel { msg, x, y, delta });
                 }
             }
             PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
@@ -128,7 +132,15 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 out.push(Msg::Key { msg, vk });
             }
             PlannedEvent::Unicode { text } => {
-                out.extend(keys::utf16_units(text).into_iter().map(|unit| Msg::Char { unit }));
+                for piece in keys::typed(text) {
+                    match piece {
+                        keys::Typed::Key(vk) => {
+                            out.push(Msg::Key { msg: WM_KEYDOWN, vk });
+                            out.push(Msg::Key { msg: WM_KEYUP, vk });
+                        }
+                        keys::Typed::Unit(unit) => out.push(Msg::Char { unit }),
+                    }
+                }
             }
             PlannedEvent::Sleep { ms } => out.push(Msg::Sleep { ms: *ms }),
         }
@@ -222,8 +234,9 @@ mod tests {
     fn wheel_deltas_match_drive_mode() {
         let ev = [
             PlannedEvent::MouseMove { x: 1.0, y: 2.0 },
-            PlannedEvent::Scroll { dx: 1, dy: -2 },
+            PlannedEvent::Scroll { dx: -1, dy: -2 },
         ];
+        // Lines, positive up and left: 2 lines down, 1 line right.
         assert_eq!(
             messages(&ev).unwrap(),
             vec![
@@ -231,13 +244,13 @@ mod tests {
                     msg: WM_MOUSEWHEEL,
                     x: 1.0,
                     y: 2.0,
-                    delta: -240
+                    delta: -80
                 },
                 Msg::Wheel {
                     msg: WM_MOUSEHWHEEL,
                     x: 1.0,
                     y: 2.0,
-                    delta: -120
+                    delta: 40
                 },
             ]
         );
@@ -248,7 +261,7 @@ mod tests {
             keys::Record::Mouse {
                 dx: 0,
                 dy: 0,
-                data: -240,
+                data: -80,
                 flags: keys::MOUSEEVENTF_WHEEL
             }
         );
@@ -257,7 +270,7 @@ mod tests {
             keys::Record::Mouse {
                 dx: 0,
                 dy: 0,
-                data: -120,
+                data: 40,
                 flags: keys::MOUSEEVENTF_HWHEEL
             }
         );
@@ -269,5 +282,26 @@ mod tests {
         assert_eq!(point_lparam(-1, 0), 0x0000_FFFF);
         assert_eq!(key_lparam(WM_KEYDOWN, 0x1C, false), 0x001C_0001);
         assert_eq!(key_lparam(WM_KEYUP, 0x1C, false) as u32, 0xC01C_0001);
+    }
+
+    #[test]
+    fn unicode_newlines_and_tabs_emit_key_messages() {
+        let got = messages(&[PlannedEvent::Unicode {
+            text: "a\r\nb\tc".into(),
+        }])
+        .unwrap();
+        let key = |msg, vk| Msg::Key { msg, vk };
+        assert_eq!(
+            got,
+            vec![
+                Msg::Char { unit: b'a' as u16 },
+                key(WM_KEYDOWN, keys::VK_RETURN),
+                key(WM_KEYUP, keys::VK_RETURN),
+                Msg::Char { unit: b'b' as u16 },
+                key(WM_KEYDOWN, keys::VK_TAB),
+                key(WM_KEYUP, keys::VK_TAB),
+                Msg::Char { unit: b'c' as u16 },
+            ]
+        );
     }
 }

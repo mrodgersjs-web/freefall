@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -53,6 +54,126 @@ import Testing
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(overlay.model.flight == nil)
         #expect(done.count == 1 && s.executor.postedCount == 0)
+    }
+
+    /// `computer.safety.started` with a target flies the Drop there while the
+    /// gate decides, and posts nothing; without a target, or after Stop, it stays put.
+    @MainActor @Test func gateStartFliesToTheTargetAndPostsNothing() async throws {
+        func started(_ data: [String: JSONValue]) -> Envelope {
+            Envelope(type: EventType.safetyStarted, ts: 0, data: .object(data))
+        }
+        let target: JSONValue = ["x": 900, "y": 500, "display": 1]
+        let (s, overlay) = session()
+        overlay.model.advance(pointer: .zero)
+        var done = 0
+        s.events.commandDone = { _, _ in done += 1 }
+        s.handle(started(["cmd_id": "c1", "target": target, "frame_seq": 1]))
+        let g = try #require(s.frames[1]).toGlobal(900, 500)  // frame pixels to global points (pixel centre)
+        let want = CGPoint(x: g.x, y: g.y)
+        if Theme.Motion.reduce {
+            #expect(overlay.model.pose.tip == want)
+        } else {
+            #expect(overlay.model.flight?.end == want)
+        }
+        #expect(done == 0 && s.queue.isEmpty && s.executor.postedCount == 0)
+
+        let (quiet, quietOverlay) = session()
+        quietOverlay.model.advance(pointer: .zero)
+        quiet.handle(started(["cmd_id": "c2"]))
+        #expect(quietOverlay.model.flight == nil)
+        quiet.userInput(.killAll)
+        quiet.handle(started(["cmd_id": "c3", "target": target, "frame_seq": 1]))
+        #expect(quietOverlay.model.flight == nil && quietOverlay.model.pose.tip != want)
+    }
+
+    static let target: JSONValue = ["x": 900, "y": 500, "display": 1]
+
+    static func safety(_ type: String, _ data: [String: JSONValue]) -> Envelope {
+        Envelope(type: type, ts: 0, data: .object(data))
+    }
+
+    /// A session whose Drop is previewing cmd c1 at (900, 500) in frame 1; the global point.
+    @MainActor func previewing() throws -> (ClientSession, OverlayController, CGPoint) {
+        let (s, overlay) = session()
+        overlay.model.advance(pointer: .zero)
+        s.handle(Self.safety(EventType.safetyStarted, ["cmd_id": "c1", "target": Self.target, "frame_seq": 1]))
+        let g = try #require(s.frames[1]).toGlobal(900, 500)
+        #expect(overlay.model.previewing)
+        return (s, overlay, CGPoint(x: g.x, y: g.y))
+    }
+
+    /// Counts click ripples (a ripple can be set and cleared in one frame step).
+    final class Ripples {
+        var points: [CGPoint] = []
+        var watch: AnyCancellable?
+        init(_ m: BuddyModel) { watch = m.$ripple.sink { [weak self] r in if let r { self?.points.append(r.point) } } }
+    }
+
+    /// Run the frame step well past any flight.
+    @MainActor func land(_ m: BuddyModel) {
+        let t = BuddyModel.now
+        m.advance(pointer: .zero, now: t + 3)
+        m.advance(pointer: .zero, now: t + 6)
+    }
+
+    @MainActor @Test func aPreviewLandsWithNoClickRipple() async throws {
+        let (s, overlay, _) = try previewing()
+        let ripples = Ripples(overlay.model)
+        land(overlay.model)
+        #expect(ripples.points.isEmpty, "nothing was clicked")
+        #expect(s.executor.postedCount == 0 && s.queue.isEmpty)
+    }
+
+    /// Every way the previewed line ends without running takes the Drop back
+    /// from the target, with no ripple, and posts nothing.
+    @MainActor @Test func aPreviewThatWillNotRunGoesBack() async throws {
+        let cases: [(String, (ClientSession, BuddyModel) -> Void)] = [
+            ("blocked", { s, _ in
+                s.handle(Self.safety(EventType.safetyFinished, ["cmd_id": "c1", "outcome": "block", "reason": "risky"]))
+            }),
+            ("withdrawn (stale target, repeat guard)", { s, _ in
+                s.handle(Self.safety(EventType.safetyFinished, ["cmd_id": "c1", "withdrawn": true]))
+            }),
+            ("confirmation declined", { s, m in
+                s.handle(Envelope(type: EventType.confirmRequest, ts: 0,
+                                  data: ["confirm_id": "k1", "cmd_id": "c1", "summary": "click 900 500", "countdown_s": 10]))
+                #expect(m.confirm != nil)
+                m.answerConfirm(false)
+            }),
+            ("confirmation timed out", { s, m in
+                s.handle(Envelope(type: EventType.confirmRequest, ts: 0,
+                                  data: ["confirm_id": "k1", "cmd_id": "c1", "summary": "click 900 500", "countdown_s": 1]))
+                m.advance(pointer: .zero, now: BuddyModel.now + 30)
+                #expect(m.confirm == nil)
+            }),
+            ("Esc twice", { s, _ in s.userInput(.killAll) }),
+        ]
+        for (name, end) in cases {
+            let (s, overlay, want) = try previewing()
+            let m = overlay.model
+            let ripples = Ripples(m)
+            end(s, m)
+            #expect(!m.previewing, "\(name)")
+            #expect(m.flight?.end != want, "\(name): still flying to the target")
+            land(m)
+            #expect(ripples.points.isEmpty, "\(name): a ripple on a line that did not run")
+            #expect(m.pose.tip != want, "\(name): parked on the target")
+            #expect(s.executor.postedCount == 0, "\(name)")
+        }
+    }
+
+    @MainActor @Test func theLineItselfStillFliesAndRipples() async throws {
+        let (s, overlay, want) = try previewing()
+        let ripples = Ripples(overlay.model)
+        var done = 0
+        s.events.commandDone = { _, _ in done += 1 }
+        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+        s.pump()
+        #expect(!overlay.model.previewing)
+        await waitUntil { done == 1 }
+        land(overlay.model)
+        if !Theme.Motion.reduce { #expect(ripples.points == [want]) }
+        #expect(s.executor.postedCount == 0)  // dry-run
     }
 
     @MainActor @Test func elementActionRunsWhileTheCompanionIsStillFlying() async throws {

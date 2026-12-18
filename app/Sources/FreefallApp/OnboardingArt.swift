@@ -3,7 +3,7 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
-// Decorative art for the onboarding sky band (720 x 176) and the welcome.
+// Decorative art for the onboarding sky band.
 // All of it is hidden from VoiceOver; every fact it shows is also in text.
 
 private let paper = Color(nsColor: NSColor(hex: 0xFFFFFF))
@@ -56,43 +56,6 @@ private struct MiniWindow<Content: View>: View {
 private func lines(_ widths: [CGFloat]) -> some View {
     VStack(alignment: .leading, spacing: 7) {
         ForEach(widths.indices, id: \.self) { i in Capsule().fill(Color.black.opacity(0.10)).frame(width: widths[i], height: 5) }
-    }
-}
-
-struct WelcomeArt: View {
-    let reduceMotion: Bool
-    @State private var float = false
-    var body: some View {
-        ZStack {
-            ForEach(0..<3) { i in
-                Circle().stroke(Color.white.opacity(0.35 - Double(i) * 0.1), lineWidth: 1.5)
-                    .frame(width: 150 + CGFloat(i) * 70, height: 150 + CGFloat(i) * 70)
-            }
-            BuddyView(state: .idle).scaleEffect(3.4)
-                .offset(y: float ? -6 : 6)
-        }
-        .offset(y: -150)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { float = true }
-        }
-    }
-}
-
-struct ModelArt: View {
-    let selected: String
-    func on(_ names: [String]) -> Bool { names.contains(selected) }
-    var body: some View {
-        ZStack {
-            SkyChip(text: "ChatGPT plan", icon: "bubble.left.fill", on: on([ChatGPTPlan.providerName])).offset(x: -205, y: -24)
-            SkyChip(text: "OpenAI", icon: "key.fill", on: on(["OpenAI"])).offset(x: -95, y: 22)
-            SkyChip(text: "Ollama, on this Mac", icon: "desktopcomputer", on: on(["Local"])).offset(x: -255, y: 28)
-            SkyChip(text: "OpenRouter", on: selected == "OpenRouter").offset(x: 118, y: -26)
-            SkyChip(text: "Anthropic", on: selected == "Anthropic").offset(x: 235, y: 10)
-            SkyChip(text: "Gemini", on: selected == "Gemini").offset(x: 112, y: 30)
-            BuddyView(state: .thinking).scaleEffect(2.0)
-        }
-        .environment(\.colorScheme, .light)
     }
 }
 
@@ -165,67 +128,6 @@ struct PermissionsArt: View {
             Text(word).font(.system(size: 13, weight: .bold)).foregroundStyle(paperInk)
                 .padding(.horizontal, 9).frame(height: 22).background(Capsule().fill(paper.opacity(0.9)))
         }
-    }
-}
-
-/// You speak (wave), Freefall answers in writing (the card).
-struct VoiceArt: View {
-    var body: some View {
-        ZStack {
-            ForEach(0..<3) { i in
-                Circle().stroke(Color.white.opacity(0.5 - Double(i) * 0.14), lineWidth: 2)
-                    .frame(width: 84 + CGFloat(i) * 38, height: 84 + CGFloat(i) * 38)
-            }
-            BuddyView(state: .listening, micLevel: 0.55).scaleEffect(2.4)
-            HStack(spacing: 4) {
-                ForEach([10, 22, 34, 18, 28, 12, 24] as [CGFloat], id: \.self) { h in
-                    Capsule().fill(Color.white.opacity(0.95)).frame(width: 5, height: h)
-                }
-            }
-            .offset(x: -190)
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Found one result").font(.system(size: 14, weight: .bold)).foregroundStyle(paperInk)
-                Text("Jev Lindqvist, Design. Opened in Directory.")
-                    .font(.system(size: 12)).foregroundStyle(paperInk2)
-                lines([150, 110])
-            }
-            .padding(12)
-            .frame(width: 210, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(paper))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
-            .offset(x: 205, y: 0)
-        }
-        .environment(\.colorScheme, .light)
-    }
-}
-
-struct ModesArt: View {
-    var body: some View {
-        HStack(spacing: 44) {
-            ZStack(alignment: .topLeading) {
-                MiniWindow(width: 170, height: 104) { lines([110, 80, 120]).padding(12) }
-                BuddyView(state: .working).scaleEffect(1.7).offset(x: 120, y: 62)
-            }
-            ZStack(alignment: .topLeading) {
-                MiniWindow(width: 170, height: 104) {
-                    Text("Search").font(.system(size: 12, weight: .semibold)).foregroundStyle(paperInk)
-                        .padding(.horizontal, 10).frame(height: 24)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.06)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(orange, lineWidth: 2).padding(-5))
-                        .padding(16)
-                }
-                BuddyView(state: .idle).scaleEffect(1.7).offset(x: 92, y: 64)
-            }
-            HStack(spacing: 6) {
-                ForEach(0..<2) { _ in
-                    Text("esc").font(.system(size: 17, weight: .semibold, design: .rounded)).foregroundStyle(paperInk)
-                        .frame(width: 54, height: 46)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(paper))
-                        .shadow(color: .black.opacity(0.16), radius: 0, y: 3)
-                }
-            }
-        }
-        .environment(\.colorScheme, .light)
     }
 }
 
@@ -322,7 +224,7 @@ struct PracticeStage: View {
                     .offset(x: target.x + 30, y: target.y + 22)
             }
         }
-        .frame(width: 720, height: OnboardingView.heroHeight)
+        .frame(width: 720, height: OnboardingView.practiceHeight)
         .environment(\.colorScheme, .light)
     }
 }

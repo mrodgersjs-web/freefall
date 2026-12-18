@@ -28,6 +28,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 
 from test_brain import make
+from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
 
@@ -65,7 +66,7 @@ FORM = PAGES + [
 ]
 
 
-async def replay(monkeypatch, elements, script, task, risk):
+async def replay(monkeypatch, elements, script, task, risk, platform="macos"):
     """Run `task` with the fake planner writing `script`; every risk question
     scores `risk`. Returns (lines the client ran, confirm requests), refusing
     every confirmation."""
@@ -73,7 +74,8 @@ async def replay(monkeypatch, elements, script, task, risk):
     planner = FakeProvider(script=[script])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
-    async with client(decider="fake") as (ws, s):
+    as_brain_host(monkeypatch, platform)
+    async with client(decider="fake", platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(*elements))
         await asyncio.sleep(0.05)
         await send(ws, "input.text.append", text=task)
@@ -123,20 +125,22 @@ def files_table():
 
 def test_gate_floor_reason_names_the_target():
     v = asyncio.run(
-        SafetyGate(FakeDecider({"risk": score(0.357)})).check(parse_line("press #15", elements=files_table()))
+        SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos").check(
+            parse_line("press #15", elements=files_table())
+        )
     )
     assert v.action == "confirm" and v.reason == 'target is button "Delete selected"'
 
 
 def test_a_pixel_click_on_the_delete_button_asks_too():
-    gate = SafetyGate(FakeDecider({"risk": score(0.357)}))
+    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
     click = parse_line("click 70 74")
     assert asyncio.run(gate.check(click)).action == "allow"  # no element known: the score decides
     assert asyncio.run(gate.assess(click, under='button "Delete selected"')).action == "confirm"
 
 
 def test_the_brain_names_the_element_under_a_pixel_click():
-    brain, _, _, _ = make('done "x"\n')
+    brain, _, _, _ = make('done "x"\n', platform="macos")
     brain.table = files_table()
     assert brain._under(parse_line("click 70 74")) == 'button "Delete selected"'
     assert brain._under(parse_line("click 4 16")) == 'link "Report 01"'

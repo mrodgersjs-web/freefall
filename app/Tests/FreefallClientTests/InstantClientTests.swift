@@ -26,6 +26,86 @@ import Testing
         return e
     }
 
+    @Test func webAndDraftUseOnlyTheWorkspace() throws {
+        let opens = Opens()
+        for (address, kind) in [("https://example.com", "url"), ("http://example.com/a", "url"),
+                                ("mailto:a@example.com?subject=Hi%20there", "draft")] {
+            let url = try #require(URL(string: address))
+            let count = opens.calls.count
+            let dry = executor(.dryRun, opens: opens).execute(.open(target: address), mapping: nil)
+            #expect(dry.ok && dry.observed["open"] == kind && opens.calls.count == count)
+            let guide = executor(.guide, opens: opens).execute(.open(target: address), mapping: nil)
+            #expect(!guide.ok && opens.calls.count == count)
+            let drive = executor(.drive, opens: opens)
+            let result = drive.execute(.open(target: address), mapping: nil)
+            #expect(result.ok && opens.calls.count == count + 1 && drive.postedCount == 0)
+            #expect(opens.calls.last?.0 == .link(url: url, browser: nil))
+            #expect(opens.calls.last?.1 == true)
+        }
+    }
+
+    @Test func backgroundLinksRouteToTheHandlerWithoutActivatingIt() {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
+        e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
+        #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
+        #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
+    }
+
+    @Test func privateLinksRequireTheBoundBrowser() throws {
+        let opens = Opens()
+        let e = executor(.drive, target: "Test Browser", opens: opens)
+        let url = try #require(URL(string: "https://example.com"))
+        let command = Command.open(target: url.absoluteString)
+        #expect(e.execute(command, mapping: nil).error == "off_target_app")
+        let browser = URL(fileURLWithPath: "/Applications/Test Browser.app")
+        e.targetBrowser = { browser }
+        #expect(e.execute(.open(target: "mailto:a@example.com"), mapping: nil).error == "off_target_app")
+        #expect(opens.calls.isEmpty)
+        #expect(e.execute(command, mapping: nil).ok)
+        #expect(opens.calls.first?.0 == .link(url: url, browser: browser))
+    }
+
+    @Test func invalidLinksNeverReachTheWorkspace() {
+        let opens = Opens()
+        let e = executor(.drive, opens: opens)
+        for address in ["file:///tmp/test", "custom:hello", "ftp://example.com"] {
+            #expect(e.execute(.open(target: address), mapping: nil).error == "open_scheme_refused")
+        }
+        for address in ["https:///missing", "http://user@example.com", "mailto:a@example.com?attach=example",
+                        "mailto:a@example.com?subject=x%0Aheader", "https://example.com/%00"] {
+            #expect(e.execute(.open(target: address), mapping: nil).error == "open_invalid_url")
+        }
+        #expect(opens.calls.isEmpty)
+    }
+
+    /// Release-lead check (#134): only http, https and mailto reach the
+    /// workspace. Anything that names another handler, a file or a script is
+    /// refused here too, whatever the brain sent, in every acting mode.
+    @Test func mustDenySchemesNeverReachTheWorkspace() {
+        let opens = Opens()
+        let refused = [
+            "file:///Applications/Calculator.app", "FILE:///etc/passwd", "javascript:alert(1)",
+            "JavaScript:alert(document.cookie)", "data:text/html,hello", "vbscript:msgbox(1)",
+            "ssh://user@example.org", "smb://server/share", "afp://server/share", "vnc://example.org",
+            "tel:+15555550100", "facetime:someone@example.org",
+            "x-apple.systempreferences:com.apple.preference.security", "itms-apps://apps.apple.com/app/id1",
+            "vscode://file/tmp/run.sh", "shortcuts://run-shortcut?name=Anything", "terminal:ls",
+        ]
+        for mode in [InputMode.drive, .background] {
+            let e = executor(mode, opens: opens)
+            for address in refused {
+                #expect(e.execute(.open(target: address), mapping: nil).error == "open_scheme_refused", "\(address)")
+            }
+            for address in ["mailto:a@example.org?cc=b@example.org", "mailto:a@example.org,b@example.org",
+                            "https://example.org/%E2%80%AEfdp.exe", "https://user:secret@example.org"] {
+                #expect(e.execute(.open(target: address), mapping: nil).error == "open_invalid_url", "\(address)")
+            }
+        }
+        #expect(opens.calls.isEmpty)
+    }
+
     @Test func openFollowsTheMode() {
         let opens = Opens()
         // Dry-run resolves and reports, opens nothing.

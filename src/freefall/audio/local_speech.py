@@ -20,6 +20,7 @@ import importlib.metadata
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -46,7 +47,14 @@ NO_RUNTIME = (
 
 
 class LocalSpeechError(RuntimeError):
-    """The local model cannot run. The message is for the user."""
+    """The local model cannot run. The message is for the user.
+
+    `detail`: the whole reason, for brain.log, when the message is the short
+    line push to talk shows (the app's overlay fits 40 characters)."""
+
+    def __init__(self, message: str, detail: str | None = None):
+        super().__init__(message)
+        self.detail = detail or message
 
 
 @dataclass(frozen=True)
@@ -212,6 +220,15 @@ def problem(spec: str) -> str | None:
     return None
 
 
+def downloaded(exclude: str = "") -> str | None:
+    """A speech model on this computer that can run now, other than `exclude`:
+    push to talk's fallback when the configured speech-to-text cannot work."""
+    for spec in MODELS:
+        if spec != exclude and problem(spec) is None:
+            return spec
+    return None
+
+
 def installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
     folder = model_dir(spec)
@@ -231,29 +248,37 @@ def install(
     its hash matched, so a stopped download never looks installed."""
     model = MODELS[spec]
     folder = model_dir(spec)
-    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
     total = sum(size for _, size, _ in model.files.values())
     done = 0
     client = http or httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0))
     try:
         for name, (remote, size, sha) in model.files.items():
-            target, part = folder / name, folder / (name + ".part")
+            target = folder / name
 
-            # This file's values, bound here (the helper runs within this iteration).
-            def save(chunks: Iterable[bytes], part=part, target=target, size=size, sha=sha, done=done) -> bool:
+            # The helper runs within this iteration with these file values.
+            def save(chunks: Iterable[bytes], target=target, size=size, sha=sha, done=done) -> bool:
                 digest, got = hashlib.sha256(), 0
-                with part.open("wb") as f:
-                    for chunk in chunks:
-                        got += len(chunk)
-                        if got > size:
-                            return False
-                        f.write(chunk)
-                        digest.update(chunk)
-                        progress(min(1.0, (done + got) / total))
-                if digest.hexdigest() != sha:
-                    return False
-                part.replace(target)
-                return True
+                fd, temp_path = tempfile.mkstemp(prefix=f"{target.name}.", suffix=".part", dir=folder)
+                part = Path(temp_path)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        for chunk in chunks:
+                            got += len(chunk)
+                            if got > size:
+                                return False
+                            f.write(chunk)
+                            digest.update(chunk)
+                            progress(min(1.0, (done + got) / total))
+                    if digest.hexdigest() != sha:
+                        return False
+                    part.replace(target)
+                    return True
+                finally:
+                    part.unlink(missing_ok=True)
 
             def read(path: Path) -> Iterable[bytes]:
                 with path.open("rb") as f:
@@ -273,13 +298,11 @@ def install(
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."
                 ) from exc
-            except OSError as exc:
-                raise LocalSpeechError(f"Cannot save the speech model: {exc.strerror or exc}") from exc
-            finally:
-                part.unlink(missing_ok=True)
             if not ok:
                 raise LocalSpeechError(f"The downloaded file {name} is not the expected one. Try again.")
             done += size
+    except OSError as exc:
+        raise LocalSpeechError(f"Cannot save the speech model: {exc.strerror or exc}") from exc
     finally:
         if http is None:
             client.close()
@@ -287,7 +310,13 @@ def install(
 
 
 def remove(spec: str) -> None:
-    shutil.rmtree(model_dir(spec), ignore_errors=True)
+    folder = model_dir(spec)
+    try:
+        shutil.rmtree(folder)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not folder.exists():
+            return
+        raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
 
 
 def language(supported: tuple[str, ...]) -> str:
@@ -324,7 +353,7 @@ class Model:
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
 
-    def transcribe(self, pcm: bytes, rate: int) -> str:
+    def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
         wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768
         if rate != RATE and len(wave):
@@ -332,14 +361,16 @@ class Model:
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
         if len(wave) < RATE // 10:
             return ""
-        return str(self.asr.recognize(wave, sample_rate=RATE, **self.options)).strip()
+        # The loaded model is shared. Override its default only for this utterance.
+        options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
+        return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 
 _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
-def _run(spec: str, pcm: bytes | None, rate: int = RATE) -> str:
+def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
     global _model
     with _lock:
         if _model is None or _model.spec != spec:
@@ -347,7 +378,7 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE) -> str:
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
             _model = Model(spec)
-        return _model.transcribe(pcm, rate) if pcm is not None else ""
+        return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
 def preload(spec: str) -> None:
@@ -357,8 +388,9 @@ def preload(spec: str) -> None:
 
 
 class LocalTranscription:
-    def __init__(self, spec: str):
+    def __init__(self, spec: str, language_hint: str = ""):
         self.name = spec
+        self.language_hint = language_hint
         self.last_ms = 0.0
 
     async def warm(self) -> None:
@@ -367,6 +399,6 @@ class LocalTranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()
-        text = await asyncio.to_thread(_run, self.name, pcm, rate)
+        text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint)
         self.last_ms = (time.perf_counter() - t0) * 1000
         return text

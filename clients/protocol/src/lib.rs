@@ -1,6 +1,13 @@
-//! Client <-> brain wire contract, v1. The source of truth is
-//! `protocol/freefall-protocol.v1.json`; `clients/core/tests/spec.rs` checks this file
-//! against it.
+//! Client <-> brain wire contract, v1, shared by the Rust clients and the
+//! Rust brain. The source of truth is `protocol/freefall-protocol.v1.json`;
+//! `clients/core/tests/spec.rs` checks the client side of this file against
+//! it and `clients/protocol/tests/spec.rs` the brain side ([`brain`]).
+//!
+//! The client payload types below are what the Windows and Linux clients
+//! send (a subset of each schema). [`brain`] holds what the brain receives:
+//! every field of every client-to-brain payload.
+
+pub mod brain;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +34,7 @@ pub mod ev {
     pub const AX_ELEMENTS: &str = "ax.elements";
     /// macOS app companion events; this skeleton does not send them yet.
     pub const MEMORY_SET: &str = "memory.set";
+    pub const ROUTINES_SET: &str = "routines.set";
     pub const ANSWER_INSERT: &str = "answer.insert";
     /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
     /// the `draw` capability, which this client does not have yet.
@@ -49,7 +57,7 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 18] = [
+pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_AUDIO_END,
@@ -66,6 +74,7 @@ pub const CLIENT_TO_BRAIN: [&str; 18] = [
     ev::AX_RESULT,
     ev::AX_ELEMENTS,
     ev::MEMORY_SET,
+    ev::ROUTINES_SET,
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
@@ -184,6 +193,12 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The owner proof of a client whose launcher started the brain: a
+    /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -199,6 +214,11 @@ pub struct FrameMeta {
     pub region: Option<[f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<u32>,
+    /// When the pixels were captured (session clock, never after the frame's
+    /// ts). The brain counts a frame captured after a command's `at` as
+    /// showing it, even when the frame arrives before the acknowledgement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -272,6 +292,11 @@ pub struct AxElement {
     /// `Some(false)` for a disabled element; omitted when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Title and text of the dialog, sheet or alert the element sits in
+    /// (`Delete "Report 12"? This cannot be undone.`), for the brain's
+    /// safety gate; omitted outside a dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -310,6 +335,17 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain's speech-to-text spec. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+    /// Speech-to-text runs on this computer. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_local: Option<bool>,
+    /// The brain's answer to the owner proof: HMAC-SHA256(token,
+    /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
+    /// the brain holds no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -352,6 +388,8 @@ pub struct WireCommand {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Commands {
     pub cmds: Vec<WireCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -372,6 +410,10 @@ pub struct Say {
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    /// Push to talk only: the brain could not transcribe the recording, so a
+    /// client may transcribe its own copy on device (the Mac app does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_fallback: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -411,7 +453,17 @@ impl BrainEvent {
         Ok(match env.kind.as_str() {
             ev::SESSION_CREATED => BrainEvent::SessionCreated(data(&env)?),
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
-            ev::COMMANDS => BrainEvent::Commands(data(&env)?),
+            ev::COMMANDS => {
+                let mut batch: Commands = data(&env)?;
+                // As on Swift, the batch supplies only missing frame references.
+                // The session still handles legacy seq and validates the mapping.
+                if let Some(seq) = batch.frame_seq {
+                    for cmd in &mut batch.cmds {
+                        cmd.frame_seq.get_or_insert(seq);
+                    }
+                }
+                BrainEvent::Commands(batch)
+            }
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),

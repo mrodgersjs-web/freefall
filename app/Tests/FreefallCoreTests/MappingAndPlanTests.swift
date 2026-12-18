@@ -73,6 +73,16 @@ import Testing
         #expect(held.isEmpty)
     }
 
+    @Test func releaseAllAtThePressPointDragsBackThenLetsGoThere() {
+        var held = HeldState()
+        held.button = .left
+        held.keys = ["shift"]
+        let rel = EventPlanner.releaseAll(&held, at: (x: 10, y: 72))
+        #expect(rel.map(\.kind) == [.mouseDrag, .mouseUp, .keyUp])
+        #expect(rel[0].x == 10 && rel[0].y == 72 && rel[1].x == 10 && rel[1].y == 72)
+        #expect(held.isEmpty)
+    }
+
     @Test func typeChunksAt20UTF16Units() throws {
         var held = HeldState()
         let text = String(repeating: "a", count: 45)

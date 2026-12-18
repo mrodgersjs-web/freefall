@@ -32,6 +32,14 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 def one(text, w, h, space=NORM1000):
@@ -179,6 +187,23 @@ def test_provider_conventions():
         coordinate_space(gem, "percent")
 
 
+@pytest.mark.parametrize(
+    "spec,space",
+    [
+        ("ollama:qwen3-vl:4b-instruct", NORM1000),
+        ("lmstudio:Qwen/Qwen3-VL-8B-Instruct-GGUF", NORM1000),
+        ("openrouter:qwen/qwen3-vl-32b-instruct", NORM1000),
+        ("ollama:qwen2.5vl:7b", PIXELS),
+        ("ollama:qwen3:4b", PIXELS),
+        ("vllm:Qwen3-VL/custom-pixel-model", PIXELS),
+    ],
+)
+def test_qwen_coordinate_space_follows_the_model(spec, space):
+    provider = get_provider(spec, Config())
+    assert coordinate_space(provider, "auto") == space
+    assert coordinate_space(provider, "pixels") == PIXELS
+
+
 def test_prompt_names_the_grid_only_for_grid_models():
     assert "0-1000 grid" in system_prompt(NORM1000)
     assert "pixels in the attached screenshot" in system_prompt(PIXELS)
@@ -210,7 +235,7 @@ def run_brain(w, h, scripts):
         decider=decider,
         ring=ring,
         executor=Executor(DryRunBackend(), clock, ks),
-        gate=SafetyGate(decider),
+        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),

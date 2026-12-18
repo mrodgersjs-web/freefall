@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from freefall.act.events import HeldState, plan_events, release_all
 from freefall.act.executor import Executor
 from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
@@ -10,13 +12,20 @@ from freefall.clock import SessionClock
 from freefall.commands import parse_line
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 RETINA = Mapping(shot_w=1280, shot_h=831, origin_x=0, origin_y=0, width_pt=1512, height_pt=982)
 
 
 def test_failed_chord_releases_only_posted_keys():
-    import pytest
-
     class Failing(DryRunBackend):
         def post(self, event):
             if event.key == "a":
@@ -57,7 +66,7 @@ def test_parse_combo_plus_and_safety():
     assert parse_combo("plus") == ["+"]
     assert parse_combo("cmd++") == ["cmd", "+"]
     assert parse_combo("cmd+plus") == ["cmd", "+"]
-    gate = SafetyGate(decider=None)
+    gate = SafetyGate(decider=None, platform="macos")
     assert asyncio.run(gate.check(parse_line("press cmd++"))).action == "allow"
     assert asyncio.run(gate.check(parse_line("press cmd+plus"))).action == "allow"
 
@@ -65,8 +74,6 @@ def test_parse_combo_plus_and_safety():
 def test_layout_shifted_and_option_punctuation():
     """Italian ISO layout stub: no real keyboard, nothing is posted."""
     from types import SimpleNamespace
-
-    import pytest
 
     from freefall.act.quartz import QuartzBackend
 
@@ -209,6 +216,81 @@ def test_parse_combo_aliases():
     assert parse_combo("cmd+nope") is None
 
 
+@pytest.mark.parametrize(("size", "stop_at"), [(7, 1), (45, 1), (45, 3)])
+def test_live_typing_honours_a_stop_even_during_the_last_chunk(size, stop_at):
+    ks = KillSwitch()
+
+    class StopDuringTyping(DryRunBackend):
+        chunks = 0
+
+        def post(self, event):
+            super().post(event)
+            if event.kind == "unicode":
+                self.chunks += 1
+                if self.chunks == stop_at:
+                    asyncio.get_running_loop().call_soon(ks.trigger, "stop")
+
+    backend = StopDuringTyping()
+    executor = Executor(backend, SessionClock(), ks, live=True)
+
+    async def go():
+        await executor.execute(parse_line("hold shift"), None)
+        return await executor.execute(parse_line('type "' + "x" * size + '"'), None)
+
+    result = asyncio.run(go())
+    assert result.error == "stopped by kill switch" and not result.injected
+    assert [e.kind for e in backend.posted] == ["key_down"] + ["unicode"] * stop_at + ["key_up"]
+    assert result.events == backend.posted[1:-1]
+    assert "".join(e.text for e in result.events) == "x" * min(size, 20 * stop_at)
+    assert backend.posted[-1].key == "shift" and not executor.held.keys
+
+
+def test_live_typing_ignores_earlier_input_and_its_own_tagged_events():
+    monitor = UserInputMonitor(KillSwitch())
+    monitor.handle("mouse_down", None, tagged=False)
+
+    class Tagged(DryRunBackend):
+        def post(self, event):
+            super().post(event)
+            monitor.handle("key_down", 0, tagged=True)
+
+    backend = Tagged()
+    executor = Executor(backend, SessionClock(), live=True)
+    executor.user_event_count = lambda: monitor.user_events
+    text = "a" * 20 + "b" * 20 + "last"
+    result = asyncio.run(executor.execute(parse_line(f'type "{text}"'), None))
+    assert result.error is None and result.injected
+    assert [e.text for e in backend.posted] == ["a" * 20, "b" * 20, "last"]
+
+
+def test_live_typing_stops_on_esc_twice_during_the_last_chunk():
+    # Esc x2 reaches the kill switch through the input monitor, as on a real
+    # keyboard. Fake input only: nothing is posted to the OS.
+    ks = KillSwitch()
+    monitor = UserInputMonitor(ks)
+
+    class EscTwice(DryRunBackend):
+        def post(self, event):
+            super().post(event)
+            if event.kind == "unicode":
+                monitor.handle("key_down", ESC_KEYCODE, tagged=False, now=10.0)
+                monitor.handle("key_down", ESC_KEYCODE, tagged=False, now=10.2)
+
+    backend = EscTwice()
+    executor = Executor(backend, SessionClock(), ks, live=True)
+    executor.user_event_count = lambda: monitor.user_events
+
+    async def go():
+        await executor.execute(parse_line("hold shift"), None)
+        return await executor.execute(parse_line('type "seven!!"'), None)
+
+    result = asyncio.run(go())
+    assert ks.reason == "Esc pressed twice"
+    assert result.error == "stopped by kill switch" and not result.injected
+    assert [e.kind for e in backend.posted] == ["key_down", "unicode", "key_up"]
+    assert backend.posted[-1].key == "shift" and not executor.held.keys
+
+
 def test_executor_dry_run_records_and_honours_killswitch():
     async def go():
         ks = KillSwitch()
@@ -230,7 +312,9 @@ def test_input_monitor_logic():
     ks = KillSwitch()
     seen = []
     killed = []
-    mon = UserInputMonitor(ks, on_user_input=seen.append, on_kill=lambda: killed.append(1))
+    mon = UserInputMonitor(
+        ks, on_user_input=lambda kind, keycode, at: seen.append(kind), on_kill=lambda: killed.append(1)
+    )
     mon.handle("mouse_move", None, tagged=True, now=0.0)  # our own event: ignored
     assert seen == []
     mon.handle("mouse_down", None, tagged=False, now=0.1)

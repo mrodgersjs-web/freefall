@@ -7,6 +7,18 @@ public final class SessionClock: @unchecked Sendable {
     public init(startNanos: UInt64) { start = startNanos }
     public func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds &- start) / 1e9 }
     public func ms(since t: Double) -> Double { (now() - t) * 1000 }
+    /// A host-time instant (mach_absolute_time ticks, as ScreenCaptureKit's
+    /// displayTime) on this clock; nil before the clock started.
+    public func at(hostTicks: UInt64) -> Double? {
+        var tb = mach_timebase_info_data_t()
+        guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
+        let nanos = UInt64((Double(hostTicks) * Double(tb.numer) / Double(tb.denom)).rounded())
+        return at(uptimeNanos: nanos)
+    }
+    /// An uptime instant in nanoseconds (DispatchTime's) on this clock; nil before the clock started.
+    public func at(uptimeNanos: UInt64) -> Double? {
+        uptimeNanos >= start ? Double(uptimeNanos - start) / 1e9 : nil
+    }
 }
 
 /// Esc twice within `window` seconds stops everything. Pure logic.
@@ -47,14 +59,19 @@ public struct ObservedInput: Equatable, Sendable {
     /// Pointer location (Quartz global points) for mouse events, when known.
     public var x: Double?
     public var y: Double?
+    /// Modifier state after a `flagsChanged` event (device-independent
+    /// modifier bits of its CGEventFlags), when known.
+    public var flags: UInt64?
 
-    public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double, x: Double? = nil, y: Double? = nil) {
+    public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double, x: Double? = nil, y: Double? = nil,
+                flags: UInt64? = nil) {
         self.kind = kind
         self.keyCode = keyCode
         self.userData = userData
         self.time = time
         self.x = x
         self.y = y
+        self.flags = flags
     }
 
     public var isOurs: Bool { userData == Freefall.eventTag }
@@ -66,6 +83,11 @@ public struct ObservedInput: Equatable, Sendable {
 /// - Esc twice within 1 s: `.killAll` (NACK scope "escape").
 /// - Any other user key or mouse button/scroll while commands are in flight:
 ///   `.interrupt` (NACK scope "user-input").
+/// - A `flagsChanged` event whose modifier state equals the last known one
+///   changes nothing and is ignored. Keyboard remappers such as
+///   Karabiner-Elements post such untagged events when the frontmost app
+///   changes (#371). A real modifier press or release changes the state and
+///   interrupts like any other key.
 /// - Plain mouse motion interrupts only past `moveThreshold` events inside
 ///   `moveWindow` seconds, so a bumped trackpad does not stop a task, and,
 ///   when `minTravel` is above 0, only once that motion covers `minTravel`
@@ -82,6 +104,9 @@ public struct InputArbiter: Sendable {
     public var minTravel = 0.0
     private var moves: [(time: Double, x: Double?, y: Double?)] = []
     public private(set) var lastUserInput: Double?
+    /// Modifier state from the last untagged `flagsChanged` event that
+    /// carried one; nothing held at start.
+    public private(set) var lastFlags: UInt64 = 0
 
     public init() {}
 
@@ -100,6 +125,11 @@ public struct InputArbiter: Sendable {
 
     public mutating func observe(_ e: ObservedInput, agentBusy: Bool) -> Decision {
         if e.isOurs { return .ignore }
+        if e.kind == .flagsChanged, let f = e.flags {
+            let unchanged = f == lastFlags
+            lastFlags = f
+            if unchanged { return .ignore }
+        }
         if e.kind == .keyDown, e.keyCode == Keys.escapeKeyCode {
             lastUserInput = e.time
             if killSwitch.onEscape(at: e.time) { return .killAll }

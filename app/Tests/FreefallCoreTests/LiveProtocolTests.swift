@@ -42,6 +42,16 @@ import Testing
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
     }
 
+    @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {
+        #expect(LiveProviders.appDefault == "gemini-live:gemini-live-1")
+        #expect(LiveProviders.forApp("gemini-duplex:gemini-live-duplex-1") == "gemini-duplex:gemini-live-duplex-1")
+        // The full-duplex model goes to Google like the other Gemini Live models.
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-duplex:gemini-live-duplex-1", openAIKey: false)
+            == ["Anthropic", "Google"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-duplex:gemini-live-duplex-1")
+            == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
+    }
+
     @Test func readsTheSpeechModelTool() {
         let s = LocalSpeechModel.status(line: "whisper:turbo missing")
         #expect(s?.id == "whisper:turbo" && s?.state == .missing)
@@ -52,6 +62,16 @@ import Testing
         #expect(SpeechModelState(line: "ready") == .ready && SpeechModelState(line: "missing") == .missing)
         #expect(SpeechModelState(line: "error Download failed. Try again.") == .failed("Download failed. Try again."))
         #expect(SpeechModelState(line: "Traceback") == nil && SpeechModelState(line: "progress x") == nil)
+    }
+
+    @Test func aFailedSpeechModelRemovalShowsTheToolsReason() {
+        #expect(SpeechModelState.removalError(succeeded: true, output: ["missing"]) == nil)
+        let why = "Cannot remove the speech model: Permission denied"
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error " + why]) == why)
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["Traceback", "error " + why, "noise"]) == why)
+        // An older brain, or a crash, prints no reason: still say it failed.
+        #expect(SpeechModelState.removalError(succeeded: false, output: []) == "The speech model could not be removed.")
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error"]) == "The speech model could not be removed.")
     }
 
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {

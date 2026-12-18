@@ -29,7 +29,7 @@ RISKY = re.compile(
     r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
-    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?\s*in|log(?:s|ging)?\s*in|logins?|resend(?:s|ing)?|"
+    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
     re.I,
 )
@@ -181,6 +181,14 @@ def strip_marks(text: str) -> str:
 _MARKED_SAFE = re.compile(r"\bpagó\b")
 
 
+def readings(text: str) -> list[str]:
+    """`text` the four ways `risky` reads it: normalized, without combining
+    marks, and both with Cyrillic and Greek lookalike letters taken as Latin."""
+    n = normalize(text)
+    s = strip_marks(n)
+    return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
+
+
 def _match(text: str) -> bool:
     return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
 
@@ -190,8 +198,12 @@ def risky(text: str) -> bool:
     without combining marks (SUBMİT), and both with Cyrillic and Greek
     lookalike letters taken as the Latin ones they imitate. The marks are
     stripped from a copy only: the accented words in the lists (eliminación)
-    and Devanagari vowel signs need them."""
-    n = normalize(text)
+    and Devanagari vowel signs need them.
+
+    An underscore is read as a space: it is a word character, so the word
+    boundary never found the word in an accessibility id such as
+    `send_button`, the only name an unlabelled icon button has."""
+    n = normalize(text).replace("_", " ")
     for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
         if _match(t) or _match(t.translate(_LOOKALIKES)):
             return True

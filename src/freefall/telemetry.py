@@ -11,6 +11,7 @@ import json
 import os
 import time
 import uuid
+from codecs import BOM_UTF8
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -55,8 +56,16 @@ class RunRecordError(ValueError):
 
 def iter_run(path: str | Path) -> Iterator[dict[str, Any]]:
     """Read events in order, identifying a possibly interrupted final write."""
-    with Path(path).open("rb") as fh:
+    path = Path(path)
+    if path.exists() and not path.is_file():
+        # A device such as /dev/zero, or a FIFO: reading it never ends, so it
+        # is not a run log. Reported like any other unreadable record.
+        raise RunRecordError(0, "not a regular file")
+    with path.open("rb") as fh:
         for lineno, row in enumerate(fh, 1):
+            # Windows PowerShell may prepend a BOM to the file, never to each record.
+            if lineno == 1:
+                row = row.removeprefix(BOM_UTF8)
             if not row.strip():
                 continue
             unterminated = not row.endswith(b"\n")
