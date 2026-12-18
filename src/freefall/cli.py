@@ -766,6 +766,18 @@ def _port_open(host: str, port: int) -> bool:
 
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
+    if getattr(args, "json_out", False):
+        from .resilience import collect_doctor_diagnostics
+
+        diag = asyncio.run(
+            collect_doctor_diagnostics(
+                cfg,
+                probe_fleet=not getattr(args, "no_fleet", False),
+                probe_cdp=True,
+            )
+        )
+        print(json.dumps(diag, indent=2))
+        return 0
     print(f"freefall {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
     perms = _perm_checks()
@@ -832,6 +844,24 @@ def cmd_doctor(args) -> int:
     else:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
+    if getattr(args, "fleet", False):
+        from .resilience import collect_doctor_diagnostics
+
+        diag = asyncio.run(collect_doctor_diagnostics(cfg, probe_fleet=True, probe_cdp=True))
+        rt = diag["runtime"]
+        cdp = diag["cdp"]
+        lat = diag["live_latency"]
+        print("\nResilience & Fleet Diagnostics (env names only, zero secret values):")
+        print_report(
+            f"live_ws_tcp_ms={lat['brain_tcp_ms']} cdp_ready={cdp['ready']} "
+            f"cdp_ports={cdp['ready_ports']} cdp_tabs={cdp['page_tabs']} "
+            f"control_sockets={rt['active_control_sockets']} asyncio_tasks={rt['active_asyncio_tasks']}",
+            first="  runtime            ",
+            rest=" " * 21,
+        )
+        for name, st in diag["fleet"].items():
+            lat_s = f"{st['last_latency_ms']}ms" if st["last_latency_ms"] is not None else "n/a"
+            print_report(f"{st['state']} (latency={lat_s})", first=f"  {name:<19}", rest=" " * 21)
     failed_pings = []
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")
@@ -1505,6 +1535,9 @@ def build_parser() -> argparse.ArgumentParser:
     common(d)
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
     d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
+    d.add_argument("--fleet", action="store_true", help="include live latency, CDP readiness, fleet breakers, sockets & tasks")
+    d.add_argument("--json", dest="json_out", action="store_true", help="print structured diagnostics JSON (zero secrets)")
+    d.add_argument("--no-fleet", dest="no_fleet", action="store_true", help="skip LAN fleet probes in --json mode")
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
