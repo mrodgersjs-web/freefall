@@ -1493,6 +1493,16 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
+                visual_decider = decider
+                if (
+                    getattr(decider, "text_only", False)
+                    and candidate.startswith(("gemini-live", "gemini-duplex"))
+                    and cfg.api_key("gemini")
+                ):
+                    try:
+                        visual_decider = get_decider("google-jev", cfg)
+                    except Exception:
+                        visual_decider = decider
                 elements = self.elements if self.target_app and not self.local else None
                 browser = None
                 if cfg.browser_cdp_url:
@@ -1505,7 +1515,7 @@ class Session:
                 resolver = Resolver(
                     ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring, browser=browser
                 )
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(self, backend, resolver, decider, speak=speak, visual_decider=visual_decider)
                 await agent.start()
                 break
             except Exception as exc:

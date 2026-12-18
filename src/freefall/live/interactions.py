@@ -131,6 +131,8 @@ class GeminiInteractionsBackend:
         voice: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         connector=connect,
+        max_reconnect_attempts: int = 3,
+        reconnect_backoff_s: float = 0.05,
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
@@ -142,9 +144,12 @@ class GeminiInteractionsBackend:
         self.voice = voice
         self._clock = clock
         self._connect = connector
+        self._max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._reconnect_backoff_s = max(0.0, float(reconnect_backoff_s))
         self._cm = None
         self._ws = None
         self._lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
         self._last_audio = -1e9
         self._closed = False
@@ -152,6 +157,7 @@ class GeminiInteractionsBackend:
         self._tools: tuple[ToolSpec, ...] = ()
         self.interaction_id: str | None = None
         self.reconnects = 0
+        self.resumptions = 0
         self.frames_sent = 0
         self.dropped_text = 0
         self.last_send_at: float | None = None
@@ -213,23 +219,34 @@ class GeminiInteractionsBackend:
                     self._pending.append(ev)  # early output, delivered by events()
 
     async def _reconnect(self) -> bool:
-        """Server drained the stream leg: attach again to the same interaction."""
+        """Server drained or dropped the stream leg: serialize and resume the same interaction."""
         if not self.interaction_id or self._closed:
             return False
-        old, self._cm, self._ws = self._cm, None, None
-        if old is not None:
-            try:
-                await old.__aexit__(None, None, None)
-            except Exception:
-                pass
-        try:
-            await self._open()
-            await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
-            await self._await_created()
-        except Exception:
+        async with self._reconnect_lock:
+            if not self.interaction_id or self._closed:
+                return False
+            for attempt in range(self._max_reconnect_attempts):
+                old, self._cm, self._ws = self._cm, None, None
+                if old is not None:
+                    try:
+                        await old.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                if attempt > 0 and self._reconnect_backoff_s > 0:
+                    await asyncio.sleep(self._reconnect_backoff_s * attempt)
+                if self._closed:
+                    return False
+                try:
+                    await self._open()
+                    await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
+                    await self._await_created()
+                except Exception:
+                    continue
+                self._said.clear()
+                self.reconnects += 1
+                self.resumptions += 1
+                return True
             return False
-        self.reconnects += 1
-        return True
 
     def _closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -330,11 +347,25 @@ class GeminiInteractionsBackend:
                     yield LiveEvent("closed")
                     return
                 batch = self._decode(raw)
+            reconnected = False
             for ev in batch:
+                if ev.get("event_type") == "interaction.requires_reconnection":
+                    if ev.get("interaction_id"):
+                        self.interaction_id = str(ev["interaction_id"])
+                    if not self._closed and await self._reconnect():
+                        sources.clear()
+                        reconnected = True
+                        break
+                    if not self._closed:
+                        yield LiveEvent("error", text="Gemini Live session resumption failed")
+                    yield LiveEvent("closed")
+                    return
                 for out in self._map(ev, sources):
                     yield out
                     if out.kind == "closed":
                         return
+            if reconnected:
+                continue
 
     def _map(self, ev: dict, sources: dict[str, str]) -> list[LiveEvent]:
         kind = ev.get("event_type", "")
@@ -394,6 +425,10 @@ class GeminiInteractionsBackend:
                 final = [LiveEvent("transcript_in", text=said, final=True)] if said else []
                 return [*final, LiveEvent("activity", active=False)]
             return [LiveEvent("turn_complete")]
+        if kind in ("function_call_cancellation", "tool_call_cancellation"):
+            raw_ids = ev.get("ids") or ev.get("call_ids") or ([ev["call_id"]] if ev.get("call_id") else [])
+            ids = [str(i) for i in raw_ids if i]
+            return [LiveEvent("tool_cancel", args={"ids": ids})] if ids else []
         if kind == "output.interrupted":  # gemini-live-1 only
             return [LiveEvent("interrupted")]
         if kind in ("interaction.status_update", "interaction.completed"):

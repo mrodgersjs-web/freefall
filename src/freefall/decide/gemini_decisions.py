@@ -144,6 +144,7 @@ class GeminiDecider:
         self.base_url = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         self.name = f"gemini-decision:{self.model}"
         self.input_tokens = 0  # running total, for cost reports
+        self.output_tokens = 0  # Decisions API always bills 0 output tokens
 
     async def decide(self, questions, *, text="", images=(), state=None):
         if not questions:

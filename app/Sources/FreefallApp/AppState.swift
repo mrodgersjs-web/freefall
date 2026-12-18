@@ -303,7 +303,11 @@ final class AppState: ObservableObject {
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        session?.setSpeech(
+            speechSettings,
+            key: { KeychainStore.read(account: "OPENAI_API_KEY") },
+            elevenKey: { KeychainStore.read(account: "ELEVENLABS_API_KEY") }
+        )
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
@@ -471,14 +475,18 @@ final class AppState: ObservableObject {
     var brainSession: String?
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
+    let audioDucker: PushToTalkAudioDucker
+
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer()) {
+         mic: any MicrophoneStreaming = MicStreamer(),
+         audioDucker: PushToTalkAudioDucker? = nil) {
         self.defaults = store
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
         self.mic = mic
+        self.audioDucker = audioDucker ?? PushToTalkAudioDucker(enabled: store === UserDefaults.standard)
         let d = store
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
@@ -1267,6 +1275,7 @@ final class AppState: ObservableObject {
     }
 
     private func endAudioCapture() {
+        audioDucker.restore()
         stopAudioWatch?()
         stopAudioWatch = nil
         audioWarningShowing = false
@@ -1404,6 +1413,7 @@ final class AppState: ObservableObject {
         mic.deviceID = chosenMicrophone
         session?.beginTalk()
         beginAudioCapture(requiresLive: false)
+        audioDucker.duck()
         do {
             try mic.start()
             listening = true

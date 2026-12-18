@@ -290,3 +290,122 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
         return true
     }
 }
+
+/// Reads and writes macOS default output volume (`0...1`) so push-to-talk audio
+/// ducking (#1973) can be tested deterministically without touching Mac speakers.
+public protocol SystemAudioVolumeControlling: AnyObject {
+    func readOutputVolume() -> Float?
+    @discardableResult func writeOutputVolume(_ volume: Float) -> Bool
+}
+
+/// CoreAudio default output virtual main volume controller (macOS).
+public final class CoreAudioOutputVolumeControl: SystemAudioVolumeControlling {
+    public init() {}
+
+    private func defaultOutputDevice() -> AudioDeviceID? {
+        var dev = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev)
+        guard status == noErr, dev != kAudioObjectUnknown else { return nil }
+        return dev
+    }
+
+    public func readOutputVolume() -> Float? {
+        guard let dev = defaultOutputDevice() else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(dev, &addr) else { return nil }
+        var volume: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        let status = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &volume)
+        return status == noErr ? Float(volume) : nil
+    }
+
+    @discardableResult
+    public func writeOutputVolume(_ volume: Float) -> Bool {
+        guard let dev = defaultOutputDevice() else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var settable = DarwinBoolean(false)
+        guard AudioObjectHasProperty(dev, &addr),
+              AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr,
+              settable.boolValue else { return false }
+        var clamped = Float32(min(1, max(0, volume)))
+        let size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &clamped) == noErr
+    }
+}
+
+/// Gently lowers system output audio while push-to-talk is held (#1973) so media
+/// does not drown out the microphone, then restores the exact previous volume
+/// unless the user manually adjusted volume in the meantime.
+public final class PushToTalkAudioDucker {
+    public var enabled: Bool
+    public let duckRatio: Float
+    public let minDuckedVolume: Float
+    private let controller: SystemAudioVolumeControlling
+    private let lock = NSLock()
+    private var savedVolume: Float?
+    private var appliedVolume: Float?
+
+    public init(
+        controller: SystemAudioVolumeControlling = CoreAudioOutputVolumeControl(),
+        enabled: Bool = true,
+        duckRatio: Float = 0.25,
+        minDuckedVolume: Float = 0.05
+    ) {
+        self.controller = controller
+        self.enabled = enabled
+        self.duckRatio = min(1, max(0.05, duckRatio))
+        self.minDuckedVolume = min(1, max(0, minDuckedVolume))
+    }
+
+    public var isDucked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return savedVolume != nil
+    }
+
+    public func duck() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled, savedVolume == nil else { return }
+        guard let current = controller.readOutputVolume(), current > 0.001 else { return }
+        let target = min(current, max(minDuckedVolume, current * duckRatio))
+        guard target < current - 0.005 else { return }
+        if controller.writeOutputVolume(target) {
+            savedVolume = current
+            appliedVolume = target
+        }
+    }
+
+    public func restore() {
+        lock.lock()
+        let saved = savedVolume
+        let applied = appliedVolume
+        savedVolume = nil
+        appliedVolume = nil
+        lock.unlock()
+        guard let saved else { return }
+        if let applied, let now = controller.readOutputVolume(), abs(now - applied) > 0.05 {
+            // User manually changed system volume while ducked: respect their new level.
+            return
+        }
+        _ = controller.writeOutputVolume(saved)
+    }
+
+    deinit {
+        restore()
+    }
+}

@@ -20,6 +20,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from ..providers.base import ProviderError
 from ..types import Frame
 from .base import Answer, Decider, MalformedDecision, Question
 
@@ -82,7 +83,9 @@ class CascadeDecider:
         self.text_only = all(bool(getattr(dec, "text_only", False)) for _, dec in self.stages)
         self.stats: dict[str, int] = {"calls": 0, "failovers": 0}
         self.last_backend: str = ""
+        self.last_stage_spec: str = ""
         self.last_latency_ms: float = 0.0
+        self.last_output_tokens: int = 0
 
     def _ordered_stages(self, questions: list[Question], images: Sequence[Frame], state: dict | None) -> list[tuple[str, Decider]]:
         # Multimodal calls prefer multimodal stages (e.g. gemini-decision-2) before text-only stages.
@@ -124,12 +127,15 @@ class CascadeDecider:
                 if idx > 0:
                     self.stats["failovers"] += 1
                 self.last_backend = getattr(decider, "name", spec)
+                self.last_stage_spec = spec
+                self.last_output_tokens = int(getattr(decider, "output_tokens", 0) or 0)
                 self.last_latency_ms = round((perf_counter() - t0) * 1000.0, 2)
                 return result
             except MalformedDecision:
                 # Fail closed: a backend answered with malformed/blocked content; never silently downgrade.
                 raise
             except (
+                ProviderError,
                 RuntimeError,
                 TimeoutError,
                 asyncio.TimeoutError,

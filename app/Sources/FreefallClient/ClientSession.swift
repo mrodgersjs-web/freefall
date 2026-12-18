@@ -195,7 +195,10 @@ public final class ClientSession {
     var mayTalk: Bool { brainVerified || config.ownerToken == nil }
 
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
+    /// Spoken `say` and Guide `answer` voice engine (Settings > Voice).
     public var speaker: SpeechEngine?
+    /// Last spoken reply in the current turn to avoid double-speaking identical `say` + Guide `answer` lines (#2047).
+    private var lastSpokenText: String?
 
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
@@ -252,7 +255,20 @@ public final class ClientSession {
     }
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
-    public func stopSpeaking() { speaker?.stop() }
+    public func stopSpeaking() {
+        lastSpokenText = nil
+        speaker?.stop()
+    }
+
+    /// Speak a reply (`say` line or Guide `answer` card, #2047) when voice is on,
+    /// Live is not speaking itself, the session is not stopped, and the exact
+    /// same text was not just spoken on this turn.
+    func speakReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, live == nil, !stopped, trimmed != lastSpokenText else { return }
+        lastSpokenText = trimmed
+        speaker?.speak(trimmed)
+    }
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
@@ -506,6 +522,7 @@ public final class ClientSession {
 
     public func resumeInput() {
         stopped = false
+        lastSpokenText = nil
         tap?.resetKillSwitch()
     }
 
@@ -583,6 +600,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        lastSpokenText = nil
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -1045,7 +1063,7 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        speakReply(text)
         events.say(text)
     }
 
@@ -1125,6 +1143,7 @@ public final class ClientSession {
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
+            if spec.shape == .answer, let text = spec.text { speakReply(text) }
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
         }
@@ -1195,6 +1214,7 @@ public final class ClientSession {
                     return
                 }
                 if let w = win { o.drawing.anchor(window: w.id, origin: w.origin) }
+                if spec.shape == .answer, let text = spec.text { self.speakReply(text) }
                 self.events.guide(GuideMark(kind: spec.shape.rawValue,
                                             point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
                                             rect: place.rect, label: spec.text))

@@ -145,6 +145,8 @@ class LiveMetrics:
     decisions: int = 0
     decision_tokens: int = 0
     interrupts: int = 0
+    prewarms: int = 0
+    barge_in_cancels: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
 
@@ -269,11 +271,15 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        visual_decider=None,
+        prewarm_interval_s: float = 0.35,
     ):
         self.s = session
         self.backend = backend
         self.resolver = resolver
         self.decider = decider
+        self.visual_decider = visual_decider
+        self.prewarm_interval_s = max(0.0, float(prewarm_interval_s))
         self.crop_below = crop_below
         self.keepalive_s = keepalive_s
         # Frame pacing (LiveKit-style): the backend's max fps while the user
@@ -319,6 +325,11 @@ class LiveAgent:
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
         self._last_dom_handle: Any = None
+        self._resolved_direct_action: JevDirectAction | None = None
+        self._resolved_next_dom: Any = None
+        self._prewarm_task: asyncio.Task | None = None
+        self._last_prewarm_t: float = -1e9
+        self._in_user_turn: bool = False
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -332,6 +343,7 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
+        self._cancel_prewarm()
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -339,6 +351,38 @@ class LiveAgent:
             t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
+
+    def _cancel_prewarm(self) -> None:
+        t, self._prewarm_task = self._prewarm_task, None
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _schedule_prewarm(self) -> None:
+        """Throttle speculative CDP+AX pre-warming while partial `transcript_in` speech arrives."""
+        if self.closed or self.heard_stop or self.resolver is None:
+            return
+        prewarm_fn = getattr(self.resolver, "prewarm", None)
+        if prewarm_fn is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_prewarm_t) < self.prewarm_interval_s:
+            return
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        self._last_prewarm_t = now
+
+        async def _run() -> None:
+            try:
+                if await prewarm_fn(min_interval_s=self.prewarm_interval_s):
+                    self.metrics.prewarms += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_run())
+        self._prewarm_task = task
+        task.add_done_callback(lambda t: setattr(self, "_prewarm_task", None) if self._prewarm_task is t else None)
 
     def cancel_tools(self) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
@@ -464,6 +508,12 @@ class LiveAgent:
                 if ev.call_id in self._answered:
                     await self._reply(ev, self._answered[ev.call_id])
                 return
+            if ev.call_id and (ev.call_id in self._cancelled_calls or ev.call_id in self._barged):
+                self._cancelled_calls.discard(ev.call_id)
+                barged = ev.call_id in self._barged
+                self._barged.discard(ev.call_id)
+                await self._reply(ev, {"ok": False, "error": BARGED_IN if barged else "cancelled"})
+                return
             if self.heard_stop:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
@@ -492,11 +542,20 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            if self.duplex and not self._in_user_turn and ev.text.strip():
+                # Post-resumption transcript delta without a prior start event still counts as barge-in.
+                self._in_user_turn = True
+                self.heard_stop = False
+                await self._barge_in()
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if not ev.final and ev.text.strip() and not self.heard_stop:
+                self._schedule_prewarm()
+            if ev.final:
+                self._in_user_turn = False
+                if self.duplex and is_stop(ev.text):
+                    await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -510,6 +569,7 @@ class LiveAgent:
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
+            self._in_user_turn = bool(ev.active)
             if ev.active:
                 self.user_text = ""
                 if self.duplex:
@@ -542,6 +602,7 @@ class LiveAgent:
         for cid, task in list(self._tool_tasks.items()):
             if not task.done():
                 self._barged.add(cid)
+                self.metrics.barge_in_cancels += 1
                 task.cancel()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
             self.playing_until = NOT_PLAYING
@@ -556,6 +617,7 @@ class LiveAgent:
         voice, and refuse its tool calls until the user speaks again."""
         s = self.s
         self.heard_stop = True
+        self._cancel_prewarm()
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
@@ -774,7 +836,11 @@ class LiveAgent:
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
-        resolved, err, _, _ = await self._resolve_line_with_action(line)
+        resolved, err, direct, next_dom = await self._resolve_line_with_action(
+            line, last_dom_handle=self._last_dom_handle
+        )
+        self._resolved_direct_action = direct
+        self._resolved_next_dom = next_dom
         return resolved, err
 
     async def act(self, lines: list[str] | str = ()) -> dict:
@@ -807,13 +873,15 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
-                last_dom = self._last_dom_handle
                 for line in batch:
-                    resolved, err, direct, next_dom = await self._resolve_line_with_action(
-                        line.strip(), last_dom_handle=last_dom
-                    )
+                    self._resolved_direct_action = None
+                    self._resolved_next_dom = self._last_dom_handle
+                    resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    direct = self._resolved_direct_action
+                    next_dom = self._resolved_next_dom
+                    self._resolved_direct_action = None
                     had_attr = hasattr(self.s, "_pending_jev_action")
                     prev_pending = getattr(self.s, "_pending_jev_action", None)
                     if direct is not None:
@@ -840,7 +908,6 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
-                    last_dom = next_dom
                     self._last_dom_handle = next_dom
         return {"ok": True, "done": done}
 
@@ -878,21 +945,60 @@ class LiveAgent:
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
         return {"ok": not failed, "done": out}
 
-    async def tool_check(self, question: str = "") -> dict:
-        if self.last_act_t is not None:
-            # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
-        frame = self.s.ring.newest()
+    async def visual_confirm(
+        self,
+        question: str = "",
+        *,
+        frame: Frame | None = None,
+        wait_after_act: bool = True,
+    ) -> dict:
+        """Multimodal 0-output-token visual confirmation routed through `google-jev` / `gemini-decision-2`
+        with instant failover to `jev` then `rig-edge:auto`."""
+        if frame is None:
+            if wait_after_act and self.last_act_t is not None:
+                # look at a frame taken after the last action
+                await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+            frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
+        decider = self.visual_decider or self.decider
+        if decider is None:
+            return {"ok": False, "error": "no decider"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
+        state: dict[str, Any] | None = None
+        browser = getattr(self.resolver, "browser", None) if self.resolver is not None else None
+        snap = getattr(browser, "last_snapshot", None) if browser is not None else None
+        if snap is not None:
+            state = {"page": {"url": snap.url, "title": snap.title, "text": snap.text[:1200]}}
         async with asyncio.timeout(8):
-            answers = await self.decider.decide([q], images=[frame])
+            if state is not None:
+                try:
+                    answers = await decider.decide([q], images=[frame], state=state)
+                except TypeError:
+                    answers = await decider.decide([q], images=[frame])
+            else:
+                answers = await decider.decide([q], images=[frame])
         self.metrics.decisions += 1
-        p = answers[0].probability if answers else None
+        a = answers[0] if answers else None
+        p = a.probability if a else None
         if p is None:
             return {"ok": False, "error": "no answer"}
-        return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
+        backend = (
+            getattr(a, "backend", None)
+            or getattr(decider, "last_backend", None)
+            or getattr(decider, "name", "")
+        )
+        out_tokens = int(getattr(decider, "last_output_tokens", getattr(decider, "output_tokens", 0)) or 0)
+        return {
+            "ok": True,
+            "answer": "yes" if p >= 0.5 else "no",
+            "probability": round(p, 2),
+            "backend": backend,
+            "output_tokens": out_tokens,
+        }
+
+    async def tool_check(self, question: str = "") -> dict:
+        return await self.visual_confirm(question, wait_after_act=True)
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])

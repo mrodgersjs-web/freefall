@@ -296,7 +296,54 @@ class Resolver:
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
         self.browser = browser  # optional JevBrowserBridge for instant CDP DOM indexing
-        self.stats = {"cdp_fast": 0, "ax": 0, "jev_dom_choice": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self._last_prewarm_t: float = -1e9
+        self._prewarmed_ax: list[dict] | None = None
+        self._prewarmed_ax_t: float = -1e9
+        self._prewarm_inflight: bool = False
+        self.stats = {
+            "cdp_fast": 0,
+            "ax": 0,
+            "jev_dom_choice": 0,
+            "ax_choice": 0,
+            "grounder": 0,
+            "miss": 0,
+            "prewarms": 0,
+        }
+
+    async def prewarm(self, *, min_interval_s: float = 0.35) -> bool:
+        """Speculatively warm CDP DOM + AX snapshots in parallel while the user is still speaking."""
+        if self.browser is None and self.ax_query is None:
+            return False
+        now = time.monotonic()
+        if self._prewarm_inflight or (now - self._last_prewarm_t) < min_interval_s:
+            return False
+        self._prewarm_inflight = True
+        self._last_prewarm_t = now
+        try:
+            ax_task = self.ax_query() if self.ax_query is not None else None
+            dom_task = self.browser.observe() if self.browser is not None else None
+            if ax_task is not None and dom_task is not None:
+                ax_res, _ = await asyncio.gather(ax_task, dom_task, return_exceptions=True)
+                if isinstance(ax_res, list):
+                    self._prewarmed_ax = ax_res
+                    self._prewarmed_ax_t = time.monotonic()
+            elif ax_task is not None:
+                try:
+                    ax_res = await ax_task
+                    if isinstance(ax_res, list):
+                        self._prewarmed_ax = ax_res
+                        self._prewarmed_ax_t = time.monotonic()
+                except Exception:
+                    pass
+            elif dom_task is not None:
+                try:
+                    await dom_task
+                except Exception:
+                    pass
+            self.stats["prewarms"] += 1
+            return True
+        finally:
+            self._prewarm_inflight = False
 
     def _found(
         self,
@@ -435,10 +482,14 @@ class Resolver:
         while self.ax_query is not None or self.browser is not None:
             previous = self.elements.latest if self.elements is not None else None
             seq = self.ring.seq if self.ring is not None else 0
-            ax_task = self.ax_query() if self.ax_query is not None else None
+            hot_ax: list[dict] | None = None
+            if self._prewarmed_ax is not None and (time.monotonic() - self._prewarmed_ax_t) <= 0.45:
+                hot_ax = self._prewarmed_ax
+                self._prewarmed_ax = None
+            ax_task = None if hot_ax is not None else (self.ax_query() if self.ax_query is not None else None)
             dom_task = self.browser.observe() if self.browser is not None else None
 
-            ax_cands: list[dict] | None = None
+            ax_cands: list[dict] | None = hot_ax
             if ax_task is not None and dom_task is not None:
                 ax_cands, snap = await asyncio.gather(ax_task, dom_task)
             elif ax_task is not None:
