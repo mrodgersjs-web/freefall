@@ -54,6 +54,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
     "openai-compatible": "http://localhost:8000/v1",
+    "rig-edge": "http://127.0.0.1:18091/v1",
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
     "whisper-local": "http://127.0.0.1:8178/v1",
@@ -83,6 +84,8 @@ CONFIG_PATHS = [
 CWD_CONFIG_UNTRUSTED = frozenset(
     {
         "base_urls",
+        "fallback_base_urls",
+        "allow_cleartext_base_url",
         "keys",
         "key_envs",
         "decider",
@@ -151,7 +154,7 @@ def ws_proxy(url: str) -> bool | None:
     return None if _is_loopback(urlsplit(url).hostname) else True
 
 
-def check_base_url(vendor: str, url: str) -> None:
+def check_base_url(vendor: str, url: str, *, allow_cleartext: bool = False) -> None:
     """Raise ValueError for a provider URL that would leak keys or screenshots.
 
     Keys and frames go to this URL. Credentials in the URL end up in logs, and
@@ -168,7 +171,7 @@ def check_base_url(vendor: str, url: str) -> None:
         raise ValueError(f"base URL for {vendor!r} must not contain credentials")
     if parts.scheme not in ("http", "https") or not host:
         raise ValueError(f"base URL for {vendor!r} must be an http:// or https:// URL")
-    cleartext_ok = os.environ.get("FREEFALL_ALLOW_CLEARTEXT_BASE_URL") == "1"
+    cleartext_ok = allow_cleartext or os.environ.get("FREEFALL_ALLOW_CLEARTEXT_BASE_URL") == "1"
     if parts.scheme == "http" and not _is_loopback(host) and not cleartext_ok:
         raise ValueError(
             f"base URL for {vendor!r} uses cleartext http:// to {host!r}, which would send keys and screenshots "
@@ -296,6 +299,8 @@ class Config:
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
+    fallback_base_urls: dict[str, list[str]] = field(default_factory=dict)
+    allow_cleartext_base_url: bool = False
 
     # Set by load_config only (INTERNAL_FIELDS): never from a config file or
     # the environment. `named`: the settings the user chose (a config file,
@@ -325,8 +330,19 @@ class Config:
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
         if url:
-            check_base_url(vendor, url)
+            check_base_url(vendor, url, allow_cleartext=self.allow_cleartext_base_url)
         return url
+
+    def fallback_urls(self, vendor: str) -> list[str]:
+        """Validated fallback base URLs for `vendor` (HA multi-lane failover)."""
+        raw = self.fallback_base_urls.get(vendor) or []
+        out: list[str] = []
+        for item in raw:
+            u = str(item).strip().rstrip("/")
+            if u:
+                check_base_url(vendor, u, allow_cleartext=self.allow_cleartext_base_url)
+                out.append(u)
+        return out
 
     def base_url_unchecked(self, vendor: str) -> str:
         """The configured URL before check_base_url. Only for callers with a

@@ -116,4 +116,17 @@ import Testing
         for _ in 0..<50 where fb.spoken.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) }
         #expect(fb.spoken == ["hello"])
     }
+
+    @Test func kokoroEngineTargetsLanSpeechEndpointWith24kPCM() {
+        let s = Speech.make(SpeechSettings(enabled: true, engine: .kokoro, voice: nil, rate: 0.5), openAIKey: { nil })
+        let engine = s as? OpenAISpeech
+        #expect(engine != nil)
+        #expect(engine?.name == "kokoro")
+        let req = engine!.request(for: "Ready.")
+        #expect(req.url == SpeechSettings.kokoroDefaultEndpoint)
+        let body = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any]
+        #expect(body?["model"] as? String == "kokoro-82m")
+        #expect(body?["voice"] as? String == SpeechSettings.kokoroDefaultVoice)
+        #expect(body?["response_format"] as? String == "pcm")
+    }
 }

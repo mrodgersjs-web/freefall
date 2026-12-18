@@ -13,11 +13,15 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 OLLAMA_PORT = 11434
-# Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
-# ("none" turns thinking off; GPT-OSS maps it to "low"); the native /api/chat
-# reads `think`. Ollama ignores fields it does not know, so both are sent and
-# whichever this Ollama version reads takes effect.
-OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+# Thinking off on Ollama / local Qwen servers. /v1/chat/completions reads
+# `reasoning_effort` ("none" turns thinking off; GPT-OSS maps it to "low"),
+# native /api/chat reads `think`, and vLLM/SGLang Qwen3.8/4 reads
+# `chat_template_kwargs.enable_thinking`. Unknown fields are ignored.
+OLLAMA_THINK_OFF = {
+    "reasoning_effort": "none",
+    "think": False,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -53,6 +57,7 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        fallback_base_urls: Sequence[str] = (),
     ):
         if vendor:
             self.vendor = vendor
@@ -66,6 +71,9 @@ class OpenAICompatibleProvider:
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
+        self.fallback_base_urls = tuple(u.rstrip("/") for u in fallback_base_urls if u and u.rstrip("/") != base_url.rstrip("/"))
+        self.last_used_url = base_url
+        self.failovers = 0
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
@@ -93,31 +101,49 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-            model_spec=self.name,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
-        self.timing.mark_done()
+        urls = (self.base_url, *self.fallback_base_urls)
+        payload = self.payload(messages, images, max_tokens)
+        headers = self.headers()
+        last_exc: Exception | None = None
+        for idx, url in enumerate(urls):
+            self.timing = StreamTiming()
+            yielded = False
+            try:
+                async for ev in sse_json(
+                    f"{url}/chat/completions",
+                    headers=headers,
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=url,
+                    model_spec=self.name,
+                ):
+                    if "error" in ev:
+                        err = ev["error"]
+                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                    for choice in ev.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            self.timing.mark_token()
+                            yielded = True
+                            yield text
+                        if choice.get("finish_reason") == "length":
+                            self.timing.truncated = True
+                    usage = ev.get("usage")
+                    if usage:
+                        self.timing.input_tokens = usage.get("prompt_tokens")
+                        self.timing.output_tokens = usage.get("completion_tokens")
+                self.last_used_url = url
+                self.timing.mark_done()
+                return
+            except Exception as exc:
+                last_exc = exc
+                # Fail over to the next lane only before any token was emitted.
+                if yielded or idx + 1 >= len(urls):
+                    raise
+                self.failovers += 1
+        if last_exc is not None:
+            raise last_exc
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:
@@ -142,4 +168,5 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
         vendor=vendor,
         think_off=think_off,
         reasoning_effort=config.reasoning_effort,
+        fallback_base_urls=config.fallback_urls(vendor),
     )

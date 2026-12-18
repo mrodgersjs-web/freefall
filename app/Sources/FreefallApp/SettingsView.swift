@@ -400,6 +400,7 @@ struct SettingsView: View {
                 }
                 Picker("Voice engine", selection: $state.voiceEngine) {
                     Text("On this Mac").tag(SpeechSettings.Engine.system)
+                    Text("Kokoro (LAN, free)").tag(SpeechSettings.Engine.kokoro)
                     Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
                     Text("ElevenLabs (cloud)").tag(SpeechSettings.Engine.elevenlabs)
                 }
@@ -409,6 +410,8 @@ struct SettingsView: View {
                     Text("Default").tag("")
                     if state.voiceEngine == .system {
                         ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    } else if state.voiceEngine == .kokoro {
+                        ForEach(SpeechSettings.kokoroVoices, id: \.id) { v in Text(v.name).tag(v.id) }
                     } else if state.voiceEngine == .elevenlabs {
                         ForEach(SpeechSettings.elevenVoices, id: \.id) { v in Text(v.name).tag(v.id) }
                     } else {
@@ -432,13 +435,15 @@ struct SettingsView: View {
                 .disabled(!state.voiceOn)
                 Text(state.voiceEngine == .system
                      ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
-                     : (state.voiceEngine == .elevenlabs
-                        ? (KeychainStore.has(account: "ELEVENLABS_API_KEY")
-                           ? "Each reply's text goes to ElevenLabs with your ElevenLabs key and plays as it streams (eleven_flash_v2_5, ~0.2 s). The talk keys or Esc stop it at once."
-                           : "Needs an ElevenLabs key in the Keychain (ELEVENLABS_API_KEY). Until then replies are spoken on this Mac.")
-                        : (KeychainStore.has(account: "OPENAI_API_KEY")
-                           ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
-                           : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac.")))
+                     : (state.voiceEngine == .kokoro
+                        ? "Spoken by Kokoro-82M on your LAN (rig28gb:18093, 24 kHz PCM, no key, zero cost). Falls back to this Mac if offline."
+                        : (state.voiceEngine == .elevenlabs
+                           ? (KeychainStore.has(account: "ELEVENLABS_API_KEY")
+                              ? "Each reply's text goes to ElevenLabs with your ElevenLabs key and plays as it streams (eleven_flash_v2_5, ~0.2 s). The talk keys or Esc stop it at once."
+                              : "Needs an ElevenLabs key in the Keychain (ELEVENLABS_API_KEY). Until then replies are spoken on this Mac.")
+                           : (KeychainStore.has(account: "OPENAI_API_KEY")
+                              ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
+                              : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))))
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }

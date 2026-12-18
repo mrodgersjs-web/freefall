@@ -786,6 +786,25 @@ import Testing
         #expect(peak > 14_000 && peak < 18_000)  // 0.5 full scale ~ 16384
     }
 
+    @Test func convertsFourChannelInputTo24kMonoPCM16() {
+        let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic)!
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                interleaved: false, channelLayout: layout)
+        let n = AVAudioFrameCount(24_000)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n)!
+        buf.frameLength = n
+        for ch in 0..<4 {
+            let p = buf.floatChannelData![ch]
+            for i in 0..<Int(n) {
+                p[i] = ch == 0 ? 0.5 * Float(sin(2 * .pi * 440 * Double(i) / 48_000)) : 0
+            }
+        }
+        let conv = PCMConverter(from: buf.format)!
+        let out = conv.convert(buf)
+        let peak = out.map { abs(Int($0)) }.max() ?? 0
+        #expect(peak > 14_000 && peak < 18_000)
+    }
+
     @Test func chunksAre40msLittleEndian() {
         var c = PCMChunker(chunkMs: 40)
         #expect(c.samplesPerChunk == 960)

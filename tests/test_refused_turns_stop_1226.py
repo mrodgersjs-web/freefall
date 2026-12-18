@@ -77,3 +77,5 @@ def test_a_turn_that_runs_a_line_resets_the_count(monkeypatch):
     # Two refused turns, a turn that ran a click, then the limit counted afresh.
     assert len(seen) == 3 + REFUSED_TURNS_LIMIT
     assert error["code"] == "stuck"
+    # Issue #1981: an acknowledged action already ran, so do not claim "nothing ran".
+    assert "nothing ran" not in error["message"]

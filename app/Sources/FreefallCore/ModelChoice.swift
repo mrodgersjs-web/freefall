@@ -74,7 +74,7 @@ public enum ModelChoice {
 
     /// Ollama model names that take images. Kept in step with
     /// `VISION_HINTS` in src/freefall/first_model.py.
-    static let visionHints = ["qwen3-vl", "qwen2.5vl", "qwen3.5", "holo", "llava", "llama3.2-vision", "minicpm-v",
+    static let visionHints = ["qwen3-vl", "qwen2.5vl", "qwen3.5", "qwen38", "looped-qwen38", "qwen4", "holo", "llava", "llama3.2-vision", "minicpm-v",
                               "moondream", "gemma3", "granite3.2-vision", "mistral-small3", "-vl", "vision"]
 
     /// A pulled Ollama model that can see the screen: the Local default when

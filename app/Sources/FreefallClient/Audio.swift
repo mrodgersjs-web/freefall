@@ -7,22 +7,50 @@ import Foundation
 public final class PCMConverter {
     public static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
     let converter: AVAudioConverter
+    let monoFormat: AVAudioFormat?
 
     public init?(from input: AVAudioFormat) {
-        guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
-        // A discrete microphone layout has no speaker positions for a mono
-        // downmix. Core Audio may return full buffers of zeros in that case.
-        // Take the first input channel, leaving standard layouts unchanged.
-        if input.channelCount > 1,
-           input.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | input.channelCount) {
-            c.channelMap = [0]
+        let isDiscrete = input.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | input.channelCount)
+        if input.channelCount > 2 && !isDiscrete {
+            // Non-discrete multichannel layouts (e.g. quadraphonic USB audio interfaces)
+            // extract channel 0 to mono float before resampling to 24 kHz PCM16.
+            guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.sampleRate,
+                                           channels: 1, interleaved: false),
+                  let c = AVAudioConverter(from: mono, to: Self.outputFormat) else { return nil }
+            monoFormat = mono
+            converter = c
+        } else {
+            guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
+            // A discrete microphone layout has no speaker positions for a mono
+            // downmix. Core Audio may return full buffers of zeros in that case.
+            // Take the first input channel, leaving standard layouts unchanged.
+            if input.channelCount > 1 && isDiscrete {
+                c.channelMap = [0]
+            }
+            monoFormat = nil
+            converter = c
         }
-        converter = c
     }
 
     public func convert(_ buffer: AVAudioPCMBuffer) -> [Int16] {
-        let ratio = Self.outputFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+        let source: AVAudioPCMBuffer
+        if let monoFormat {
+            guard let channels = buffer.floatChannelData,
+                  let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength) else { return [] }
+            mono.frameLength = buffer.frameLength
+            let count = Int(buffer.frameLength)
+            if buffer.format.isInterleaved {
+                let stride = Int(buffer.format.channelCount)
+                for i in 0..<count { mono.floatChannelData![0][i] = channels[0][i * stride] }
+            } else {
+                mono.floatChannelData![0].update(from: channels[0], count: count)
+            }
+            source = mono
+        } else {
+            source = buffer
+        }
+        let ratio = Self.outputFormat.sampleRate / source.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(source.frameLength) * ratio + 32)
         guard let out = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) else { return [] }
         var fed = false
         var err: NSError?
@@ -33,7 +61,7 @@ public final class PCMConverter {
             }
             fed = true
             status.pointee = .haveData
-            return buffer
+            return source
         }
         guard err == nil, let p = out.int16ChannelData else { return [] }
         return Array(UnsafeBufferPointer(start: p[0], count: Int(out.frameLength)))

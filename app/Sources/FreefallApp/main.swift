@@ -334,10 +334,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         b.image = StatusIcon.image(running: activity.isActive)
         let label = activity.displayLabel
         let word = label == .idle ? "" : ", \(label.word)"
+        // The menu-bar item is the Drop logo and nothing else while Freefall is
+        // resting: no sentence next to it. A short state word (Working,
+        // Waiting for you...) appears only while it is actually busy; the full
+        // disclosure sentence stays in the tooltip and the popover.
         if state.status == .connected {
-            item.length = NSStatusItem.variableLength
-            b.imagePosition = .imageLeading
-            b.title = " " + state.menuBarTitle
+            let title = label == .idle ? "" : " " + label.word
+            b.title = title
+            b.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+            item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
             b.toolTip = "\(state.sendingText). Hold \(state.companion.talk.display) to talk."
             b.setAccessibilityLabel("Freefall\(word). \(state.sendingText)")
         } else {
@@ -463,7 +468,9 @@ enum AppWindows {
     }
 }
 
-/// Menu-bar icon: template outline, with an orange dot during tasks or microphone capture.
+/// Menu-bar icon: the Freefall Drop brand mark, filled, as a template image
+/// so it follows the menu bar's light and dark appearance. While Freefall is
+/// working or the microphone is open a small dot is cut into the Drop.
 enum StatusIcon {
     static func image(running: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
@@ -476,16 +483,15 @@ enum StatusIcon {
             p.appendArc(withCenter: pt(16, 16), radius: 9 * k, startAngle: atan2(7.34 - 16, 18.43 - 16) * 180 / .pi,
                         endAngle: atan2(18.43 - 16, 7.34 - 16) * 180 / .pi, clockwise: false)
             p.close()
-            p.lineWidth = 1.4
-            NSColor.black.setStroke()
-            p.stroke()
+            NSColor.black.setFill()
+            p.fill()
             if running {
-                NSColor(srgbRed: 1, green: 0.384, blue: 0.2, alpha: 1).setFill()
-                NSBezierPath(ovalIn: NSRect(x: 13, y: 13, width: 4, height: 4)).fill()
+                NSGraphicsContext.current?.cgContext.setBlendMode(.clear)
+                NSBezierPath(ovalIn: NSRect(x: 11.2, y: 13.2, width: 4.4, height: 4.4)).fill()
             }
             return true
         }
-        img.isTemplate = !running
+        img.isTemplate = true
         return img
     }
 }

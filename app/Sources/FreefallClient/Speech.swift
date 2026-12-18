@@ -22,6 +22,7 @@ public struct SpeechSettings: Equatable, Sendable {
         case system  // on-device, default
         case openai  // cloud, optional
         case elevenlabs  // cloud, optional: ElevenLabs streaming PCM (eleven_flash_v2_5)
+        case kokoro  // local LAN OpenAI-compatible PCM (Kokoro-82M, 24 kHz, $0)
     }
 
     /// Spoken replies are opt-in: off unless the user turned them on.
@@ -51,12 +52,24 @@ public struct SpeechSettings: Equatable, Sendable {
         ("bIHbv24MWmeRgasZH58o", "Will - Relaxed Optimist"),
     ]
     public static let elevenDefaultVoice = "EXAVITQu4vr4xnSDxMaL"
+
+    /// Local LAN Kokoro-82M voices (rig28gb:18093 OpenAI-compatible 24 kHz PCM).
+    public static let kokoroVoices: [(id: String, name: String)] = [
+        ("af_heart", "Heart (Warm US Female)"),
+        ("af_bella", "Bella (Clear US Female)"),
+        ("am_michael", "Michael (Calm US Male)"),
+        ("am_adam", "Adam (Direct US Male)"),
+        ("bf_emma", "Emma (British Female)"),
+    ]
+    public static let kokoroDefaultVoice = "af_heart"
+    public static let kokoroDefaultEndpoint = URL(string: "http://192.168.68.56:18093/v1/audio/speech")!
 }
 
 public enum Speech {
     /// The engine for these settings, or nil when voice is off. The cloud
     /// voice needs an OpenAI key; without one the on-device voice speaks.
-    public static func make(_ s: SpeechSettings, openAIKey: () -> String?, elevenKey: () -> String? = { nil }) -> SpeechEngine? {
+    public static func make(_ s: SpeechSettings, openAIKey: () -> String?, elevenKey: () -> String? = { nil },
+                            kokoroURL: URL = SpeechSettings.kokoroDefaultEndpoint) -> SpeechEngine? {
         guard s.enabled else { return nil }
         let local = SystemSpeech(voice: s.engine == .system ? s.voice : nil, rate: s.rate)
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
@@ -67,6 +80,12 @@ public enum Speech {
             let known = SpeechSettings.elevenVoices.map(\.id)
             let voice = s.voice.flatMap { known.contains($0) ? $0 : nil } ?? SpeechSettings.elevenDefaultVoice
             return ElevenLabsSpeech(key: key, voice: voice, rate: s.rate, fallback: local)
+        }
+        if s.engine == .kokoro {
+            let known = SpeechSettings.kokoroVoices.map(\.id)
+            let voice = s.voice.flatMap { known.contains($0) ? $0 : nil } ?? SpeechSettings.kokoroDefaultVoice
+            return OpenAISpeech(key: "local", voice: voice, rate: s.rate, fallback: local,
+                                endpoint: kokoroURL, model: "kokoro-82m", name: "kokoro")
         }
         return local
     }
@@ -123,7 +142,7 @@ public protocol PCMSink: AnyObject {
 extension VoicePlayer: PCMSink {}
 
 public final class OpenAISpeech: SpeechEngine {
-    public let name = "openai"
+    public let name: String
     public static let endpoint = URL(string: "https://api.openai.com/v1/audio/speech")!
     public static let model = "gpt-4o-mini-tts"
     /// 100 ms of PCM16 at 24 kHz: the first chunk played, and each after it.
@@ -135,6 +154,8 @@ public final class OpenAISpeech: SpeechEngine {
     let key: String
     let voice: String
     let speed: Double
+    let endpoint: URL
+    let model: String
     let sink: PCMSink
     let fetch: Fetch
     let fallback: SpeechEngine?
@@ -147,23 +168,27 @@ public final class OpenAISpeech: SpeechEngine {
     private var generation = 0
 
     public init(key: String, voice: String = "alloy", rate: Double = 0.5, sink: PCMSink = VoicePlayer(),
-                fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
+                fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch,
+                endpoint: URL = OpenAISpeech.endpoint, model: String = OpenAISpeech.model, name: String = "openai") {
+        self.name = name
         self.key = key
         self.voice = voice
         // 0.5 -> 1x; 0 -> 0.5x; 1 -> 2x (the API takes 0.25...4).
         self.speed = pow(2, (min(1, max(0, rate)) - 0.5) * 2)
+        self.endpoint = endpoint
+        self.model = model
         self.sink = sink
         self.fallback = fallback
         self.fetch = fetch
     }
 
     public func request(for text: String) -> URLRequest {
-        var r = URLRequest(url: Self.endpoint)
+        var r = URLRequest(url: endpoint)
         r.httpMethod = "POST"
         r.timeoutInterval = 20
         r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["model": Self.model, "input": text, "voice": voice, "response_format": "pcm",
+        let body: [String: Any] = ["model": model, "input": text, "voice": voice, "response_format": "pcm",
                                    "speed": (speed * 100).rounded() / 100]
         r.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return r

@@ -218,9 +218,10 @@ def failure_message(result) -> str:
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
-        # No model text in it: the reason only counts turns (public #1226).
+        # No model text in it: the reason only counts turns (public #1226, #1981).
+        tail = ", so nothing ran" if "nothing ran" in (result.error or "") else ""
         text = (
-            "Stopped: every planned line was refused for several turns, so nothing ran "
+            f"Stopped: every planned line was refused for several turns{tail} "
             "(for example a system shortcut, which Background and Private mode never send)"
         )
     elif result.status == "stuck":

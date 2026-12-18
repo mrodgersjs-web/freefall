@@ -2024,8 +2024,11 @@ class Brain:
                 self._refused_streak += 1
                 if self._refused_streak >= REFUSED_TURNS_LIMIT:
                     result.status = "stuck"
-                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    tail = "" if self._prev_actions else ", so nothing ran"
+                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row{tail}"
                     return True
+            else:
+                self._refused_streak = 0  # wait/say turn breaks consecutive refused streak (#1981)
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
