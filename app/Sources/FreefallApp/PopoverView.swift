@@ -27,6 +27,7 @@ struct PopoverView: View {
     var body: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
+            CockpitStatusHUDView(hud: state.cockpitHUD).padding(.horizontal, 14).padding(.bottom, 8)
             if let note = state.brainNote, state.status != .connected {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }

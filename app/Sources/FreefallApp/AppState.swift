@@ -381,6 +381,23 @@ final class AppState: ObservableObject {
         }
     }
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
+    /// Selected one-click engine profile (Settings > Models) persisted in UserDefaults.
+    @Published var engineProfile: EngineProfile {
+        didSet { defaults.set(engineProfile.rawValue, forKey: "engineProfile") }
+    }
+    /// True once the user explicitly selected an EngineProfile (keeps legacy/first-run picks untouched).
+    var engineProfileExplicit: Bool {
+        didSet { defaults.set(engineProfileExplicit, forKey: "engineProfileExplicit") }
+    }
+    /// Custom OpenAI-compatible endpoint URL and wire format (#2067).
+    @Published var customEndpointURL: String {
+        didSet { defaults.set(customEndpointURL, forKey: "customEndpointURL") }
+    }
+    @Published var customEndpointFormat: EngineProfile.CustomEndpointFormat {
+        didSet { defaults.set(customEndpointFormat.rawValue, forKey: "customEndpointFormat") }
+    }
+    /// Lightweight observable telemetry model for the popover/HUD engine + click-tier strip.
+    let cockpitHUD: CockpitHUDModel
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
@@ -545,16 +562,30 @@ final class AppState: ObservableObject {
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
-        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        let initialLive = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        liveProvider = initialLive
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
-        voiceLocal = d.bool(forKey: "voiceLocal")
+        let initialVoiceLocal = d.bool(forKey: "voiceLocal")
+        voiceLocal = initialVoiceLocal
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
         voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
+        let savedProfile = d.string(forKey: "engineProfile").flatMap(EngineProfile.init(rawValue:))
+        engineProfileExplicit = d.bool(forKey: "engineProfileExplicit") || savedProfile != nil
+        let initialProfile = savedProfile ?? EngineProfile.inferred(
+            provider: d.string(forKey: "provider") ?? "",
+            liveProvider: initialLive,
+            voiceLocal: initialVoiceLocal
+        )
+        engineProfile = initialProfile
+        customEndpointURL = d.string(forKey: "customEndpointURL") ?? EngineProfile.defaultCustomEndpointURL
+        customEndpointFormat = d.string(forKey: "customEndpointFormat")
+            .flatMap(EngineProfile.CustomEndpointFormat.init(rawValue:)) ?? .openAIChat
+        cockpitHUD = CockpitHUDModel(profile: initialProfile)
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
         TaskBook.stopStale(&tasks, session: brainSession)  // nothing is live yet at load
@@ -583,13 +614,65 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+    var providerSpec: String {
+        if engineProfileExplicit && engineProfile == .customOpenAICompatible {
+            return engineProfile.providerSpec(provider: provider, model: model, customFormat: customEndpointFormat)
+        }
+        return BrainLaunch.spec(provider: provider, model: model)
+    }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        let voice = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel)
+        if engineProfileExplicit {
+            return engineProfile.serveArguments(voice: voice)
+        }
+        return voice.serveArguments
+    }
+    var brainExtraEnvironment: [String: String] {
+        engineProfileExplicit
+            ? engineProfile.environmentOverrides(customEndpointURL: customEndpointURL, customFormat: customEndpointFormat)
+            : [:]
+    }
+
+    /// Apply a one-click EngineProfile preset, persisting the choice and wiring backend cascade settings.
+    func selectEngineProfile(_ profile: EngineProfile) {
+        engineProfileExplicit = true
+        engineProfile = profile
+        defaults.set(profile.rawValue, forKey: "engineProfile")
+        defaults.set(true, forKey: "engineProfileExplicit")
+        let mapping = profile.backendMapping(customModel: profile == .customOpenAICompatible ? model : "")
+        providerPickedForMe = false
+        provider = mapping.provider
+        model = mapping.model
+        liveProvider = mapping.liveProvider
+        voiceLocal = mapping.voiceLocal
+        cockpitHUD.apply(
+            profile: profile,
+            reportedProvider: brainReportsProvider,
+            reportedDecider: brainReportsDecider,
+            liveDetail: liveDetail
+        )
+        applyBrainSettings()
+    }
+
+    /// Apply changes to custom endpoint URL or API wire format (#2067).
+    func applyCustomEndpointSettings() {
+        defaults.set(customEndpointURL, forKey: "customEndpointURL")
+        defaults.set(customEndpointFormat.rawValue, forKey: "customEndpointFormat")
+        guard engineProfile == .customOpenAICompatible else { return }
+        engineProfileExplicit = true
+        cockpitHUD.apply(
+            profile: engineProfile,
+            reportedProvider: brainReportsProvider,
+            reportedDecider: brainReportsDecider,
+            liveDetail: liveDetail
+        )
+        applyBrainSettings()
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -874,6 +957,7 @@ final class AppState: ObservableObject {
         let accounts = self.brainAccounts
         let read = self.brainKeys
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
+                          extraEnvironment: self.brainExtraEnvironment,
                           keys: { read(accounts) }, done: done)
     }
 
@@ -1037,6 +1121,12 @@ final class AppState: ObservableObject {
             self.brainReportsProvider = created.provider
             self.brainReportsSTT = created.stt
             self.brainReportsSpecs = [created.provider, created.decider, stt].compactMap { $0 }
+            self.cockpitHUD.apply(
+                profile: self.engineProfile,
+                reportedProvider: created.provider,
+                reportedDecider: created.decider,
+                liveDetail: self.liveDetail
+            )
             // The brain sends screen, text or audio to a company the user
             // has not accepted (a hand-started brain with a key in its shell,
             // or a safety checker set outside the config file the app reads):
@@ -1094,6 +1184,12 @@ final class AppState: ObservableObject {
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
+            self.cockpitHUD.apply(
+                profile: self.engineProfile,
+                reportedProvider: self.brainReportsProvider,
+                reportedDecider: self.brainReportsDecider,
+                liveDetail: self.liveDetail
+            )
             if !l.on && self.live { self.endLive(notify: false) }
         }
         s.events.say = { [weak self] text in
@@ -1606,6 +1702,8 @@ final class AppState: ObservableObject {
         var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
+        let observedMs = out.observed["latency_ms"].flatMap(Double.init).map { Int($0.rounded()) }
+        cockpitHUD.recordCommand(via: out.via, latencyMs: observedMs)
     }
 
     func clock(_ c: ClockReport) {
@@ -1616,6 +1714,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
+        cockpitHUD.recordClock(via: tasks[i].steps[j].via, dispatchMs: c.disp)
         HistoryStore.save(tasks, session: brainSession)
     }
 }

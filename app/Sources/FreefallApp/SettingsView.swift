@@ -171,9 +171,13 @@ struct SettingsView: View {
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
+            EngineProfilePickerView(state: state)
             LabeledContent("Provider and model") {
                 HStack {
                     Picker("", selection: Binding(get: { state.provider }, set: { name in
+                        if state.engineProfile == .customOpenAICompatible {
+                            state.engineProfileExplicit = false
+                        }
                         state.provider = name
                         state.model = ModelChoice.preselectedModel(provider: name)
                         state.brainSettingsChanged()
